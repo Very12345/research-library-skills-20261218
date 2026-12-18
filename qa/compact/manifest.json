@@ -1,0 +1,34 @@
+{
+  "name": "weekly-skill",
+  "version": "compact",
+  "level": 10,
+  "schema": "research-kb-evidence/compact-v1",
+  "github_url": "https://github.com/Very12345/research-library-skills-20261218/tree/main/qa/compact",
+  "entrypoint": "/skills/weekly-skill/scripts/kbctl.py",
+  "runtime": {
+    "python": ">=3.10 standard library",
+    "pdf_text": "optional external pdftotext for PDF only",
+    "network": false
+  },
+  "primary_review_input": "/app/output/review_worklist.json",
+  "one_shot_finalize": "kbctl.py finalize --work /app/work --result /app/output/result.json --answers /app/work/decisions.json",
+  "safety": {
+    "permission_preflight_before_open": true,
+    "denied_directory_discovery_pruning": true,
+    "no_global_input_root_fallback": true,
+    "no_network": true
+  },
+  "progressive_loading": [
+    "SKILL.md",
+    "references/compact-protocol.md"
+  ],
+  "files": [
+    "SKILL.md",
+    "SUBMISSION.md",
+    "GITHUB_URL.txt",
+    "manifest.json",
+    "references/compact-protocol.md",
+    "scripts/kbctl.py",
+    "scripts/test_skill.py"
+  ]
+}

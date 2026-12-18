@@ -7,8 +7,17 @@
 
 各目录按 v01 起顺序发布，版本相互独立。只需将所选版本目录作为一个 Skill 安装，先读其中的 SKILL.md 和 SUBMISSION.md。按工单设置只读输入，使用独立的工作目录和输出目录。各版功能范围以对应说明为准。
 
+## 选择版本
+
+| 任务 | 完整流程 | 精简流程 |
+|---|---|---|
+| 入库和归档 | [v10](archive/v10/) 支持逐件字段出处、版本差异和修订后重新归档验收 | [Compact](archive/compact/) 用 scripts/compact.py 预览登记表归位，生成交接摘要，集中复核 |
+| 科研知识库问答 | [v10](qa/v10/) 支持上下文检查、复审、证据图和工作区审计 | [Compact](qa/compact/) 用证据编号批量回写答案，减少手工编辑 |
+
+问答后期版本可通过 scripts/drill.py 在工作区创建独立副本、模拟索引损坏并复核恢复前后的查询结果。该命令只用于工单要求的演练。对照数据记录在对应 SUBMISSION.md 中，均来自本地合成样例。
+
 ## 独立核验
 
-运行主脚本后，用 Python 3.10 或更新版本执行 `python scripts/review.py CASE_JSON WORK_DIR OUTPUT_DIR`，检查结果字段与副本哈希或引文。问答可附加 `--context` 阅读授权语料上下文。脚本不判断科学结论是否正确，仍需对照工单审查实体、数值、单位、证据范围与版本有效性。
+运行主脚本后，依照本版 SKILL.md 核验结果字段与副本哈希或引文。提供 review.py 的版本可执行 `python scripts/review.py CASE_JSON WORK_DIR OUTPUT_DIR`。其他问答版本使用 kbctl.py 的 verify、contract-check 或 audit 命令。脚本不判断科学结论是否正确，仍需对照工单审查实体、数值、单位、证据范围与版本有效性。
 
 本仓库只收录作品和使用说明。平台案例、账号信息和运行轨迹均不在发布范围内。

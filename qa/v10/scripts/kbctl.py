@@ -2675,9 +2675,23 @@ def _output_contract_fields(case: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(fields))
 
 
+def resolved_alias_paths(result):
+    """Keep distinct document targets; never silently choose an ambiguous alias."""
+    docs = {d['doc_id']: d for d in result.get('documents', []) if d.get('access')=='allowed'}
+    paths = {}
+    for row in (result.get('versions') or {}).get('aliases', []):
+        alias = row.get('alias')
+        target = docs.get(row.get('target_doc_id'), {}).get('relative_path')
+        if alias and target:
+            paths.setdefault(alias, set()).add(target)
+    return {a: sorted(values)[0] if len(values)==1 else sorted(values) for a,values in paths.items()}
+
+
 def _contract_target(field: str, result: dict[str, Any]) -> tuple[bool, Any, str]:
     key = norm(field).replace("-", "_").replace(" ", "_")
     mapping: list[tuple[tuple[str, ...], Any]] = [
+        (("alias_map", "alias_mapping", "别名映射"), resolved_alias_paths(result)),
+        (("alias_records", "alias_details", "别名记录"), (result.get("versions") or {}).get("aliases", [])),
         (("case_id", "caseid", "任务id", "案例id"), result.get("case_id")),
         (("status", "状态"), result.get("status")),
         (("answer", "answers", "qa", "问答", "问答结果"), result.get("answers")),
