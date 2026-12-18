@@ -1,0 +1,28 @@
+{
+  "name": "weekly-skill",
+  "version": "v01",
+  "level": 1,
+  "schema": "research-kb-evidence/v1",
+  "github_url": "https://github.com/Very12345/research-library-skills-20261218/tree/main/qa/v01",
+  "entrypoint": "/skills/weekly-skill/scripts/kbctl.py",
+  "runtime": {
+    "python": ">=3.10 standard library",
+    "pdf_text": "optional external pdftotext for PDF only",
+    "network": false
+  },
+  "added_in_this_release": [
+    "权限先于读取的盘点：仅用元数据/访问控制预检，未通过者不打开、不哈希、不进入索引。",
+    "多格式离线抽取：TXT/Markdown/CSV/TSV/JSON/PDF 文本层/DOCX/XLSX，统一为文件、版本、定位器、原句证据。",
+    "SHA-256 重复组、保守版本状态、JSON 检索索引与清单。",
+    "原句检索式问答：回答只拼接可定位原句，缺证时明确拒答；输出逐条引文与操作记录。",
+    "本地合成回归与带哈希链的审计日志；只读原始输入，所有产物写入 work/output。"
+  ],
+  "all_features": [
+    "权限先于读取的盘点：仅用元数据/访问控制预检，未通过者不打开、不哈希、不进入索引。",
+    "多格式离线抽取：TXT/Markdown/CSV/TSV/JSON/PDF 文本层/DOCX/XLSX，统一为文件、版本、定位器、原句证据。",
+    "SHA-256 重复组、保守版本状态、JSON 检索索引与清单。",
+    "原句检索式问答：回答只拼接可定位原句，缺证时明确拒答；输出逐条引文与操作记录。",
+    "本地合成回归与带哈希链的审计日志；只读原始输入，所有产物写入 work/output。"
+  ],
+  "frozen_after": "ready-v01.txt"
+}
