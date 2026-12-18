@@ -145,7 +145,10 @@ def audit_handoff(out: Path, *, include_deliverables: bool = True, report_path: 
         verdict = "accepted_with_limitations"
     else:
         verdict = "accepted"
-    limitations = [i.get("message") for i in boundary] + [f"版本歧义：{x.get('message')}" for x in (core.read_json(out / "manifests" / "versions.json").get("ambiguities", []) if (out / "manifests" / "versions.json").exists() else [])]
+    limitations = [
+        ("权限边界" if i.get("code") == "permission_denied" else "符号链接边界") + f"（{i.get('code')}）：{i.get('message')}"
+        for i in boundary
+    ] + [f"版本歧义：{x.get('message')}" for x in (core.read_json(out / "manifests" / "versions.json").get("ambiguities", []) if (out / "manifests" / "versions.json").exists() else [])]
     report = {
         "schema": 1,
         "generated_at": core.now_utc(),

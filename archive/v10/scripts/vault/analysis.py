@@ -703,11 +703,40 @@ def enrich_metadata(
             if key in existing["fields"]:
                 d[key] = existing["fields"][key]
 
+    # 逐件汇总：一个物理文档一行，所有字段都回链到 field_provenance 的来源/定位/原句。
+    md_by_id = {m["doc_id"]: m for m in all_mds}
+    prov_by_doc: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in field_prov:
+        prov_by_doc[p["doc_id"]].append(p)
+    file_prov_rows: list[dict[str, Any]] = []
+    for d in docs:
+        doc_id = d["doc_id"]
+        md = md_by_id.get(doc_id, {"fields": {}})
+        field_detail: dict[str, Any] = {}
+        for field, value in (md.get("fields") or {}).items():
+            evs = [
+                {k: p.get(k) for k in ("source", "source_kind", "locator", "quote", "method", "status")}
+                for p in prov_by_doc.get(doc_id, []) if p.get("field") == field
+            ]
+            if value not in (None, "", []):
+                field_detail[field] = {"value": value, "evidence": evs}
+        file_prov_rows.append({
+            "doc_id": doc_id, "library_relpath": d.get("library_relpath"), "sha256": d.get("sha256"),
+            "stored_sha256": d.get("stored_sha256"), "canonical_source": d.get("canonical_source"), "sources": d.get("sources", []),
+            "version": (md.get("fields") or {}).get("version"), "work_id": (md.get("fields") or {}).get("work_id"),
+            "title": (md.get("fields") or {}).get("title"), "authors": (md.get("fields") or {}).get("authors"),
+            "aliases": (md.get("fields") or {}).get("aliases") or [],
+            "extraction_status": d.get("extraction_status"), "extraction_method": d.get("extraction_method"),
+            "fields": field_detail, "field_names": sorted(field_detail),
+            "basis": "仅显式原文/文档属性/附属登记表字段；每个值附 evidence；未知字段不按文件名猜测",
+            "status": "explicit_fields" if field_detail else ("no_explicit_metadata" if d.get("extraction_status") == "ok" else "limited_extraction"),
+        })
     manifests = out / "manifests"
     core.dump_jsonl(manifests / "extraction.jsonl", extraction_rows)
     core.dump_jsonl(manifests / "segments.jsonl", segment_rows)
     core.dump_jsonl(manifests / "field_provenance.jsonl", field_prov)
     core.dump_json(manifests / "field_provenance.json", {"schema": 1, "fields": field_prov})
+    core.dump_jsonl(manifests / "file_provenance.jsonl", file_prov_rows)
     # 重写 v01 文件清单，加入解析字段/状态，不改变哈希或落库事实。
     core.dump_jsonl(manifests / "files.jsonl", result["documents"])
     core.write_csv(
@@ -727,12 +756,59 @@ def enrich_metadata(
     result["summary"]["extraction_non_ok"] = sum(1 for r in extraction_rows if r["status"] != "ok")
     result["summary"]["fields_with_provenance"] = len(field_prov)
     result["summary"]["documents_with_fields"] = sum(1 for m in all_mds if m["fields"])
-    for a in ("manifests/extraction.jsonl", "manifests/segments.jsonl", "manifests/field_provenance.jsonl", "manifests/field_provenance.json"):
+    result["summary"]["file_provenance_rows"] = len(file_prov_rows)
+    for a in ("manifests/extraction.jsonl", "manifests/segments.jsonl", "manifests/field_provenance.jsonl", "manifests/field_provenance.json", "manifests/file_provenance.jsonl"):
         if a not in result["artifacts"]:
             result["artifacts"].append(a)
     result.setdefault("capabilities_added", []).append("逐字段出处：每个非空字段均写入 field_provenance.jsonl（来源、定位、原引句、方法）")
     core.add_operation(operations, "metadata_extracted", "library files", "recorded", extraction_ok=result["summary"]["extraction_ok"], fields=len(field_prov))
     return result
+
+
+_NUM_RE = re.compile(r"(?<![A-Za-z0-9])[-+]?\d+(?:\.\d+)?")
+
+
+def numeric_changes(removed_lines: list[str], added_lines: list[str]) -> list[dict[str, Any]]:
+    """从实际增删行中配对相近表述，给出可核对的数值前后值与差值；不推断非数值语义。"""
+    import difflib
+    def norm(line: str) -> str:
+        s = _NUM_RE.sub("#", line.casefold())
+        return re.sub(r"\s+", " ", s).strip()
+    out: list[dict[str, Any]] = []
+    used: set[int] = set()
+    for old in removed_lines:
+        old_nums = [float(x) for x in _NUM_RE.findall(old)]
+        if not old_nums:
+            continue
+        best = None
+        for j, new in enumerate(added_lines):
+            if j in used:
+                continue
+            new_nums = [float(x) for x in _NUM_RE.findall(new)]
+            if len(new_nums) != len(old_nums):
+                continue
+            score = difflib.SequenceMatcher(None, norm(old), norm(new)).ratio()
+            if best is None or score > best[0]:
+                best = (score, j, new, new_nums)
+        if best is None or best[0] < 0.62:
+            continue
+        score, j, new, new_nums = best
+        used.add(j)
+        for idx, (a, b) in enumerate(zip(old_nums, new_nums)):
+            if abs(a - b) < 1e-12:
+                continue
+            delta = round(b - a, 8)
+            # 只对变化数字附近取单位/标签片段，保留原行全文作为核对依据。
+            unit = ""
+            m = re.search(re.escape(_NUM_RE.findall(old)[idx]) + r"\s*([A-Za-z%°℃]+)", old)
+            if m:
+                unit = m.group(1)
+            out.append({
+                "before": a, "after": b, "delta": delta, "unit": unit,
+                "old_line": old, "new_line": new, "line_similarity": round(score, 4),
+                "basis": "实际抽取文本的增删行配对；差值=after-before",
+            })
+    return out
 
 
 def enrich_versions(
@@ -1011,8 +1087,15 @@ def enrich_versions(
                 "text_length_before": len(old_text),
                 "text_length_after": len(new_text),
             })
+            rec["numeric_changes"] = numeric_changes(removed, added)
         else:
             rec["limitations"] = "至少一方无可用抽取文本；未计算语义/行差异，仅保留哈希与大小事实"
+        rec["decision_basis"] = {
+            "rule": "版本边来自登记表 supersedes/work_id/version 或行政说明的明确替代/修订句；mtime 不参与判定",
+            "from_version": next((f.get("version") for f in result.get("documents", []) if f.get("doc_id") == a), None),
+            "to_version": next((f.get("version") for f in result.get("documents", []) if f.get("doc_id") == b), None),
+            "evidence": e.get("evidence", []),
+        }
         diffs.append(rec)
 
     alias_rows = sorted(aliases_map.values(), key=lambda x: (x["alias"].casefold(), x["doc_id"]))

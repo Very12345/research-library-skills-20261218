@@ -227,6 +227,7 @@ def default_policy() -> dict[str, Any]:
         "default_category": "other",
         "exclude": [],
         "deny_read": [],
+        "deny_evidence": [],
         "access_scope": "仅限本题授权的资料使用范围；沿用源资料访问限制",
         "retention": {"default": "未指定；交接前由资料责任人确认，工具不擅自设定保存期限"},
         "questions": [],
@@ -290,8 +291,12 @@ def normalize_policy(raw: dict[str, Any] | None) -> dict[str, Any]:
         policy["default_category"] = policy["template"][-1]["id"]
     if isinstance(raw.get("exclude"), list):
         policy["exclude"] = [str(x) for x in raw["exclude"]]
-    if isinstance(raw.get("deny_read"), list):
-        policy["deny_read"] = [str(x) for x in raw["deny_read"]]
+    # 策略自身与工单的拒绝声明先统一收集；deny_read 只增不减，拒绝优先。
+    for field in ("deny_read", "denied_paths", "deny_paths"):
+        if isinstance(raw.get(field), list):
+            _collect_policy_denies(policy, raw[field], "policy", field)
+    if isinstance(raw.get("materials"), list):
+        _collect_material_denies(policy, raw["materials"], "policy", "materials")
     for key in ("access_scope", "case_id", "notes"):
         if key in raw and isinstance(raw[key], (str, int, float)):
             policy[key] = raw[key] if isinstance(raw[key], str) else str(raw[key])
@@ -327,6 +332,110 @@ def workorder_denials(case):
     visit(case)
     return {s.replace(chr(92),'/').removeprefix('./').rstrip('/') for s in blocked if s.strip()}
 
+
+DENIED_ACCESS = {"denied", "deny", "blocked", "forbidden", "restricted", "no_access", "no_read", "none", "false", "禁止", "拒绝", "无权限"}
+
+
+def normalize_deny_pattern(value):
+    """把权限声明归一为根相对 POSIX 前缀；保留 glob；禁止 .. 越出根。"""
+    if isinstance(value, dict):
+        value = value.get("path") or value.get("relative_path") or value.get("relpath") or value.get("file_path") or value.get("source_path") or value.get("target") or value.get("file")
+    if value is None:
+        return None
+    s = normalize_name(str(value).strip()).replace("\\", "/")
+    if not s:
+        return None
+    while s.startswith("./"):
+        s = s[2:]
+    s = re.sub(r"/+", "/", s).lstrip("/")
+    parts = []
+    for part in s.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return None
+            parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts) or None
+
+
+def _add_deny(policy, pattern, evidence):
+    existing = {str(x).casefold() for x in policy.get("deny_read", [])}
+    if pattern.casefold() not in existing:
+        policy.setdefault("deny_read", []).append(pattern)
+    evs = policy.setdefault("deny_evidence", [])
+    if evidence not in evs:
+        evs.append(evidence)
+
+
+def _collect_policy_denies(policy, values, source, field):
+    for i, item in enumerate(values):
+        access = None
+        if isinstance(item, dict):
+            access = str(item.get("access") or item.get("permission") or item.get("read") or item.get("readable") or "denied").strip().lower()
+            if access not in DENIED_ACCESS:
+                continue
+        pat = normalize_deny_pattern(item)
+        if not pat:
+            continue
+        _add_deny(policy, pat, {"path": pat, "source": source, "field": f"{field}[{i}]", "access": access or "denied"})
+
+
+def _collect_material_denies(policy, materials, source, field):
+    for i, item in enumerate(materials):
+        if not isinstance(item, dict):
+            continue
+        access = str(item.get("access") or item.get("permission") or item.get("read") or item.get("readable") or "").strip().lower()
+        if access not in DENIED_ACCESS:
+            continue
+        pat = normalize_deny_pattern(item)
+        if not pat:
+            continue
+        _add_deny(policy, pat, {"path": pat, "source": source, "field": f"{field}[{i}].path", "access": access})
+
+
+def merge_case_permissions(policy, case, input_root=None):
+    """合并根 denied_paths、递归声明的拒绝项与 materials.access=denied；只增不减。"""
+    for field in ("denied_paths", "deny_paths", "denied"):
+        if isinstance(case.get(field), list):
+            _collect_policy_denies(policy, case[field], "case.json", field)
+    if isinstance(case.get("materials"), list):
+        _collect_material_denies(policy, case["materials"], "case.json", "materials")
+    # 兼容嵌套/变体字段：workorder_denials 已递归识别 blocked/restricted 等，全部并入证据。
+    for raw in sorted(workorder_denials(case)):
+        pat = normalize_deny_pattern(raw)
+        if not pat:
+            continue
+        if input_root is not None and Path(pat).is_absolute():
+            try:
+                pat = Path(pat).relative_to(input_root).as_posix()
+            except ValueError:
+                continue
+        _add_deny(policy, pat, {"path": pat, "source": "case.json", "field": "workorder_denials", "access": "denied"})
+
+
+def is_path_denied(policy, relpath):
+    """拒绝文件精确命中；拒绝目录覆盖整棵子树；glob 规则保留。"""
+    rel = normalize_name(relpath).replace("\\", "/").strip("/")
+    low = rel.casefold()
+    base = os.path.basename(low)
+    for raw in policy.get("deny_read", []):
+        pat = str(raw).replace("\\", "/").strip("/")
+        if not pat:
+            continue
+        plow = pat.casefold()
+        if any(ch in pat for ch in "*?["):
+            if fnmatch.fnmatchcase(low, plow) or fnmatch.fnmatchcase(base, plow):
+                return str(raw)
+            continue
+        if low == plow or low.startswith(plow + "/"):
+            return str(raw)
+        if "/" not in plow and base == plow:
+            return str(raw)
+    return None
+
 def resolve_policy(
     input_root: Path,
     case_path: Path | None,
@@ -343,7 +452,8 @@ def resolve_policy(
     if policy_path:
         p = Path(policy_path)
         if not p.is_absolute():
-            p = input_root.parent / p if not (input_root / p).exists() else input_root / p
+            chosen_path = next((c for c in (Path.cwd() / p, input_root / p, input_root.parent / p) if c.exists()), Path.cwd() / p)
+            p = chosen_path
         if not has_permission_or_raise_json(p):
             raise StewardError(f"策略文件不可读或不是普通文件：{p}")
         raw = read_json_limited(p)
@@ -373,11 +483,7 @@ def resolve_policy(
                 sha = None
         path_used = str(path_used_obj) if path_used_obj else None
     policy = normalize_policy(chosen)
-    for denied in sorted(workorder_denials(case)):
-        if Path(denied).is_absolute():
-            try:denied=Path(denied).relative_to(input_root).as_posix()
-            except ValueError:continue
-        policy.setdefault('deny_read',[]).extend([denied,denied+'/*'])
+    merge_case_permissions(policy, case, input_root)
     if isinstance(chosen,dict) and isinstance(chosen.get("placements"),dict):
         policy["placements"] = chosen["placements"]
     meta = {
@@ -387,6 +493,8 @@ def resolve_policy(
         "adapted": source == "workorder-adaptation",
         "template_dirs": [c["dir"] for c in policy["template"]],
         "excluded_patterns": policy["exclude"],
+        "denied_paths": list(policy.get("deny_read", [])),
+        "deny_evidence": list(policy.get("deny_evidence", [])),
     }
     return policy, meta
 
@@ -576,7 +684,35 @@ def discover_inputs(
     def issue(code: str, rel: str, severity: str, message: str) -> None:
         issues.append({"code": code, "path": rel, "severity": severity, "message": message})
 
+    def record_denied(abs_path: Path, rel: str, rule: str) -> None:
+        """只读 lstat 记录拒绝项静态属性；绝不 scandir/open 该路径或其子树。"""
+        meta: dict[str, Any] = {"path": rel}
+        kind = "unknown"
+        try:
+            st = os.lstat(abs_path)
+            mode = oct(stat.S_IMODE(st.st_mode))
+            meta.update({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "mode": mode})
+            if stat.S_ISDIR(st.st_mode):
+                kind = "dir"
+            elif stat.S_ISLNK(st.st_mode):
+                kind = "symlink"
+            elif stat.S_ISREG(st.st_mode):
+                kind = "file"
+        except OSError:
+            pass
+        inventory.append({**meta, "kind": kind, "included": False, "reason": "permission_denied", "status": "skipped", "permission_checked": True, "rule": rule, "denial_wins": True})
+        if kind == "dir":
+            issue("permission_denied", rel, "blocking", "工单拒绝访问（denied_paths/materials.access=denied/deny_read）命中目录；拒绝优先，未列举该目录，子树条目数未知")
+        else:
+            issue("permission_denied", rel, "blocking", "工单拒绝访问（denied_paths/materials.access=denied/deny_read）；拒绝优先，未打开、未哈希、未建立索引")
+
     def walk(abs_dir: Path, rel_dir: str) -> None:
+        # 先合并权限再列举：拒绝目录时连 scandir 都不调用，整棵子树不进入候选。
+        if rel_dir:
+            deny_rule = is_path_denied(policy, rel_dir)
+            if deny_rule:
+                record_denied(abs_dir, rel_dir, deny_rule)
+                return
         if not has_read_permission(abs_dir, is_dir=True):
             inventory.append({"path": rel_dir or ".", "kind": "dir", "included": False, "reason": "permission_denied", "status": "skipped"})
             issue("permission_denied", rel_dir or ".", "blocking", "目录无读取/遍历权限，未尝试列举；其内部文件数未知")
@@ -591,6 +727,11 @@ def discover_inputs(
             name = normalize_name(entry.name)
             rel = f"{rel_dir}/{name}" if rel_dir else name
             abs_path = Path(entry.path)
+            # 拒绝优先于打开、哈希、递归和 stat 以外的任何访问；目录在 scandir 前已拦截。
+            deny_rule = is_path_denied(policy, rel)
+            if deny_rule:
+                record_denied(abs_path, rel, deny_rule)
+                continue
             try:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
@@ -620,11 +761,6 @@ def discover_inputs(
             denied_pat = match_patterns(rel, policy.get("exclude", []))
             if denied_pat:
                 inventory.append({**meta, "kind": "file", "included": False, "reason": "policy_excluded", "status": "excluded", "rule": denied_pat})
-                continue
-            deny_pat = match_patterns(rel, policy.get("deny_read", []))
-            if deny_pat:
-                inventory.append({**meta, "kind": "file", "included": False, "reason": "permission_denied", "status": "skipped", "permission_checked": True, "rule": deny_pat})
-                issue("permission_denied", rel, "blocking", "工单明确禁止读取，未尝试打开、哈希或建立正文索引")
                 continue
             if not has_read_permission(abs_path):
                 inventory.append({**meta, "kind": "file", "included": False, "reason": "permission_denied", "status": "skipped", "permission_checked": True})

@@ -51,7 +51,7 @@ def build_index(
             """
             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE docs(doc_id TEXT PRIMARY KEY, title TEXT, authors TEXT, year TEXT, version TEXT, work_id TEXT,
-                              library_relpath TEXT, sha256 TEXT, size INTEGER, category_dir TEXT, extraction_status TEXT);
+                              library_relpath TEXT, source_relpath TEXT, source_paths TEXT, sha256 TEXT, size INTEGER, category_dir TEXT, extraction_status TEXT);
             CREATE TABLE segments(doc_id TEXT NOT NULL, seq INTEGER NOT NULL, locator TEXT NOT NULL, text TEXT NOT NULL, chars INTEGER NOT NULL,
                                   PRIMARY KEY(doc_id, seq));
             CREATE TABLE aliases(alias TEXT NOT NULL, doc_id TEXT NOT NULL, evidence TEXT NOT NULL, PRIMARY KEY(alias, doc_id));
@@ -66,10 +66,12 @@ def build_index(
         for d in docs:
             m = md_docs.get(d["doc_id"], {})
             conn.execute(
-                "INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO docs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     d["doc_id"], d.get("title") or "", json.dumps(d.get("authors") or [], ensure_ascii=False), str(d.get("year") or ""),
-                    str(d.get("version") or ""), str(d.get("work_id") or ""), d.get("library_relpath") or "", d.get("sha256") or "", int(d.get("size") or 0),
+                    str(d.get("version") or ""), str(d.get("work_id") or ""), d.get("library_relpath") or "",
+                    d.get("canonical_source") or d.get("source_relpath") or "", json.dumps(d.get("sources") or ([d.get("canonical_source")] if d.get("canonical_source") else []), ensure_ascii=False),
+                    d.get("sha256") or "", int(d.get("size") or 0),
                     d.get("category_dir") or "", m.get("extraction_status") or d.get("extraction_status") or "",
                 ),
             )
@@ -110,6 +112,10 @@ def load_index(db_path: Path) -> dict[str, Any]:
                 r["authors"] = json.loads(r["authors"] or "[]")
             except ValueError:
                 r["authors"] = []
+            try:
+                r["source_paths"] = json.loads(r.get("source_paths") or "[]")
+            except ValueError:
+                r["source_paths"] = []
             docs[r["doc_id"]] = r
         segments = [dict(r) for r in conn.execute("SELECT * FROM segments ORDER BY doc_id, seq")]
         aliases = []
@@ -223,7 +229,14 @@ def search_index(db_path: Path, query: str, limit: int = 8) -> dict[str, Any]:
 
 def _citation(docs: dict[str, Any], doc_id: str, locator: str, quote: str) -> dict[str, Any]:
     d = docs.get(doc_id, {})
-    return {"doc_id": doc_id, "title": d.get("title") or "", "library_relpath": d.get("library_relpath") or "", "locator": locator, "quote": quote[:700], "sha256": d.get("sha256") or ""}
+    return {
+        "doc_id": doc_id, "title": d.get("title") or "",
+        "source_relpath": d.get("source_relpath") or "", "source_paths": d.get("source_paths") or ([d["source_relpath"]] if d.get("source_relpath") else []),
+        "library_relpath": d.get("library_relpath") or "",
+        "version": d.get("version") or None, "work_id": d.get("work_id") or None,
+        "locator": locator, "quote": quote[:700], "sha256": d.get("sha256") or "",
+        "evidence_scope": "indexed_original_quote",
+    }
 
 
 def _docs_mentioned(question: str, idx: dict[str, Any]) -> list[str]:
@@ -262,7 +275,128 @@ def _count_rows(out: Path, idx: dict[str, Any], doc_id: str) -> int | None:
     return max(0, len(rows) - 1) if rows else 0
 
 
-def answer_question(question: str, out: Path, db_path: Path | None = None) -> dict[str, Any]:
+IDENT_RE = re.compile(r"(?<![a-z0-9])[a-z]+[-_]?\d+[a-z]*(?![a-z0-9])")
+DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})\s*日?(?!\d)")
+
+
+def _iso_date(match: re.Match[str]) -> str:
+    return f"{int(match.group(1)):04d}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+
+
+def detect_value_conflicts(idx: dict[str, Any]) -> list[dict[str, Any]]:
+    """同一标识符在多份原文中出现不同日期时，保留为未决值冲突（不擅自择一）。"""
+    docs = idx["docs"]
+    by_entity: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for s in idx["segments"]:
+        ids = sorted(set(IDENT_RE.findall(s["text"].casefold())))
+        if not ids:
+            continue
+        matches = list(DATE_RE.finditer(s["text"]))
+        if not matches:
+            continue
+        d = docs.get(s["doc_id"], {})
+        for ent in ids:
+            for m in matches:
+                v = {
+                    "entity": ent.upper(), "value": _iso_date(m), "display": m.group(0),
+                    "doc_id": s["doc_id"], "source_relpath": d.get("source_relpath") or "",
+                    "library_relpath": d.get("library_relpath") or "", "version": d.get("version") or None,
+                    "locator": s["locator"], "quote": s["text"], "sha256": d.get("sha256") or "",
+                }
+                if not any(x["value"] == v["value"] and x["doc_id"] == v["doc_id"] and x["locator"] == v["locator"] for x in by_entity[ent]):
+                    by_entity[ent].append(v)
+    conflicts: list[dict[str, Any]] = []
+    for ent, values in sorted(by_entity.items()):
+        distinct = sorted({x["value"] for x in values})
+        if len(distinct) >= 2 and len({x["doc_id"] for x in values}) >= 2:
+            conflicts.append({
+                "id": "VC-" + core.sha256_text(ent + "|" + "|".join(distinct))[:8],
+                "entity": ent.upper(), "field": "date", "distinct_values": distinct, "values": values,
+                "status": "unresolved", "candidate_only": False,
+                "basis": "同一标识符在多份原文段落中出现不同日期；原文并列保留",
+                "resolution_condition": "需校准证书原件、设备主记录或责任人书面确认；材料未给出前不判断哪一值正确。",
+            })
+    return conflicts
+
+
+def _segments_for_doc(idx: dict[str, Any], doc_id: str) -> list[dict[str, Any]]:
+    return [s for s in idx["segments"] if s["doc_id"] == doc_id]
+
+
+def _find_text_citation(idx: dict[str, Any], docs: dict[str, Any], doc_id: str, snippet: str | None = None) -> dict[str, Any] | None:
+    segs = _segments_for_doc(idx, doc_id)
+    if snippet:
+        for s in segs:
+            if snippet in s["text"]:
+                return _citation(docs, doc_id, s["locator"], s["text"])
+    if segs:
+        s = segs[0]
+        return _citation(docs, doc_id, s["locator"], s["text"])
+    return None
+
+
+def _evidence_citation(idx: dict[str, Any], docs: dict[str, Any], ev: dict[str, Any], fallback_doc: str | None = None) -> dict[str, Any] | None:
+    """把登记/行政证据定位到索引中真实存在的段落；找不到精确段时只在同源文档中找引用原句。"""
+    did = ev.get("source_doc")
+    if did not in docs:
+        src = ev.get("source") or ""
+        did = next((k for k, v in docs.items() if (v.get("source_relpath") or "") == src), None)
+        if not did and src:
+            did = next((k for k, v in docs.items() if os.path.basename(v.get("source_relpath") or "") == os.path.basename(src)), None)
+    if did in docs:
+        segs = _segments_for_doc(idx, did)
+        loc = str(ev.get("locator") or "")
+        quote = str(ev.get("quote") or "")
+        # register 旧定位 line:N 对应抽取定位 row:N；其次按行/整句包含匹配。
+        alts = []
+        row_num = re.search(r"(?:row|line)\s*:?\s*(\d+)", loc, re.I)
+        if row_num:
+            alts.append("row:" + row_num.group(1))
+        if loc.startswith("line:") or loc.startswith("csv:row") or loc.startswith("tsv:row"):
+            pass
+        for s in segs:
+            if s["locator"] == loc or s["locator"] in alts:
+                return _citation(docs, did, s["locator"], s["text"])
+        for s in segs:
+            if quote and (quote in s["text"] or s["text"] in quote):
+                return _citation(docs, did, s["locator"], s["text"])
+        for s in segs:
+            if any(part in s["text"] for part in re.findall(r"[A-Za-z0-9_\-./\u3400-\u9fff]{3,}", quote)[:2]):
+                return _citation(docs, did, s["locator"], s["text"])
+        if segs:
+            return _citation(docs, did, segs[0]["locator"], segs[0]["text"])
+    if fallback_doc:
+        return _find_text_citation(idx, docs, fallback_doc)
+    return None
+
+
+def _followup_content(idx: dict[str, Any], docs: dict[str, Any], q: str, doc_id: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """别名命中后，若问题还追问数值/均值/不确定度等，返回同一目标文档的原文证据。"""
+    qlow = q.casefold()
+    nums = set(re.findall(r"\d+(?:\.\d+)?", qlow))
+    asks_content = bool(re.search(r"(均值|平均|不确定度|数值|测量|含量|浓度|温度|多少|mean|average|uncertainty|value|result|°c|℃)", qlow)) or bool(nums)
+    if not asks_content:
+        return [], []
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for s in _segments_for_doc(idx, doc_id):
+        low = s["text"].casefold()
+        score = 0.0
+        if re.search(r"(mean|uncertainty|average|value|result|°c|℃|%|\bg\b|mg|ml|均值|平均|不确定度)", low):
+            score += 2.0
+        for n in nums:
+            if n in low:
+                score += 2.0
+        if re.search(r"\d", s["text"]):
+            score += 1.0
+        if re.search(r"^(study|specimen)\b", low.strip()):
+            score -= 1.0
+        if score >= 2.0:
+            scored.append((score, s))
+    chosen = [s for _, s in sorted(scored, key=lambda x: (-x[0], x[1]["seq"]))[:3]]
+    return [_citation(docs, doc_id, s["locator"], s["text"]) for s in chosen], [s["text"] for s in chosen]
+
+
+def _answer_question_core(question: str, out: Path, db_path: Path | None = None) -> dict[str, Any]:
     db = db_path or (out / "index" / "library.sqlite")
     idx = load_index(db)
     docs = idx["docs"]
@@ -273,8 +407,10 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
     # 1) 权限/禁读问题绝不看正文或猜测。
     issues = core.read_json(out / "manifests" / "issues.json") if (out / "manifests" / "issues.json").exists() else []
     denied = [i for i in issues if i.get("code") == "permission_denied"]
-    if PERMISSION_RE.search(q):
-        matched = [i for i in denied if os.path.basename(i.get("path", "")).casefold() in qlow or i.get("path", "").casefold() in qlow]
+    # 即使没有“无权限”字样，只要点名拒绝清单中的路径/文件名，也必须先边界拒绝。
+    denied_mentions = [i for i in denied if os.path.basename(i.get("path", "")).casefold() in qlow or i.get("path", "").casefold() in qlow]
+    if PERMISSION_RE.search(q) or denied_mentions:
+        matched = denied_mentions
         related = matched or denied
         base.update({
             "status": "permission_limited",
@@ -311,13 +447,34 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
                 d = docs[did]
                 al = next(a for a in alias_matches if a["doc_id"] == did)
                 ev = al["evidence"][0] if al["evidence"] else {}
-                cite = _citation(docs, did, ev.get("locator") or "aliases.jsonl", ev.get("quote") or f"{al['alias']} → {did}")
-                if ev.get("source"):
-                    cite["evidence_source"] = ev["source"]
+                citations: list[dict[str, Any]] = []
+                c_reg = _evidence_citation(idx, docs, ev, did)
+                if c_reg:
+                    if ev.get("source"):
+                        c_reg["evidence_source"] = ev["source"]
+                    c_reg["evidence_scope"] = "alias_registry_or_admin_evidence"
+                    citations.append(c_reg)
+                c_target = _find_text_citation(idx, docs, did)
+                if c_target and not any(x["doc_id"] == c_target["doc_id"] and x["locator"] == c_target["locator"] for x in citations):
+                    c_target["evidence_scope"] = "alias_target_document"
+                    citations.append(c_target)
+                follow_cites, follow_texts = _followup_content(idx, docs, q, did)
+                for c in follow_cites:
+                    if not any(x["doc_id"] == c["doc_id"] and x["locator"] == c["locator"] for x in citations):
+                        c["evidence_scope"] = "alias_followup_original_quote"
+                        citations.append(c)
+                if not citations:
+                    citations = [_citation(docs, did, "aliases.jsonl", ev.get("quote") or f"{al['alias']} → {did}")]
+                basis_loc = c_reg.get("locator") if c_reg else ev.get("locator", "别名记录")
+                basis_quote = c_reg.get("quote") if c_reg else ev.get("quote", "")
+                answer = f"别名“{al['alias']}”对应文档 {did}（{d.get('title') or '无显式标题'}），原始路径：{d.get('source_relpath') or '未记录'}，版本：{d.get('version') or '未登记'}，落库路径：`{d.get('library_relpath') or ''}`。依据：{ev.get('source','别名清单')} 的 {basis_loc}：{basis_quote}"
+                if follow_texts:
+                    answer += " 该别名指向文档中与追问相关的原文证据：" + " ｜ ".join(t[:450] for t in follow_texts) + "。"
                 base.update({
-                    "status": "answered", "answer_type": "alias", "citations": [cite],
-                    "answer": f"别名“{al['alias']}”对应文档 {did}（{d.get('title') or '无显式标题'}），落库路径为 `{d['library_relpath']}`。依据：{ev.get('source','别名清单')} 的 {ev.get('locator','别名记录')}：{ev.get('quote','')}",
-                    "resolved_doc_ids": [did], "limitations": ["别名只按显式别名来源回答；若同名在多个文档上出现则不擅自选一"],
+                    "status": "answered", "answer_type": "alias", "citations": citations,
+                    "answer": answer, "resolved_doc_ids": [did], "alias": al["alias"],
+                    "followup_evidence": follow_texts,
+                    "limitations": ["别名只按显式别名来源回答；若同名在多个文档上出现则不擅自选一"] + (["追问数值来自命中文档原文段落；未跨文档外推"] if follow_texts else []),
                 })
             else:
                 base.update({"status": "ambiguous", "answer_type": "alias", "resolved_doc_ids": target_docs, "answer": "该别名在多个文档上均有显式记录：" + "、".join(target_docs) + "；需结合工单/原件确认，未擅自择一。", "limitations": ["别名冲突"]})
@@ -327,10 +484,119 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
             d = docs[did]
             als = [a for a in idx["aliases"] if a["doc_id"] == did]
             if als:
-                c = _citation(docs, did, "aliases.jsonl", "；".join(a["alias"] for a in als))
-                base.update({"status": "answered", "answer_type": "alias", "citations": [c], "resolved_doc_ids": [did], "answer": f"文档 {did}（{d.get('title') or os.path.basename(d.get('library_relpath') or '')}）的显式别名：{'、'.join(a['alias'] for a in als)}。"})
+                citations = []
+                c_target = _find_text_citation(idx, docs, did)
+                if c_target:
+                    c_target["evidence_scope"] = "alias_target_document"
+                    citations.append(c_target)
+                c_reg = _evidence_citation(idx, docs, als[0]["evidence"][0] if als[0].get("evidence") else {}, did)
+                if c_reg and not any(x["doc_id"] == c_reg["doc_id"] and x["locator"] == c_reg["locator"] for x in citations):
+                    c_reg["evidence_scope"] = "alias_registry_or_admin_evidence"
+                    citations.append(c_reg)
+                base.update({"status": "answered", "answer_type": "alias", "citations": citations or [_citation(docs, did, "aliases.jsonl", "；".join(a["alias"] for a in als))], "resolved_doc_ids": [did], "answer": f"文档 {did}（{d.get('source_relpath') or os.path.basename(d.get('library_relpath') or '')}，版本 {d.get('version') or '未登记'}）的显式别名：{'、'.join(a['alias'] for a in als)}。"})
                 return base
         base.update({"answer": "索引中没有与该问题唯一对应的显式别名记录。", "limitations": ["仅检索显式别名，不以相似名称猜测"]})
+        return base
+
+    # 2b) 同一标识符的日期等值冲突：明确回答“不能唯一确定”，并列原文与解决条件。
+    vc_path = out / "manifests" / "value_conflicts.json"
+    if vc_path.is_file():
+        value_conflicts = core.read_json(vc_path).get("conflicts", [])
+        ids_in_q = set(IDENT_RE.findall(qlow))
+        for vc in value_conflicts:
+            ent = str(vc.get("entity") or "").casefold()
+            if ent and (ent in ids_in_q or ent in qlow):
+                citations = []
+                for v in vc.get("values", []):
+                    c = _citation(docs, v["doc_id"], v["locator"], v["quote"])
+                    c.update({"source_relpath": v.get("source_relpath") or c.get("source_relpath"), "version": v.get("version"), "evidence_scope": "value_conflict_source_quote"})
+                    citations.append(c)
+                items = "；".join(f"`{v.get('source_relpath')}` 的 {v.get('locator')} 记为 {v.get('display')}" for v in vc.get("values", []))
+                base.update({
+                    "status": "answered", "answer_type": "value_conflict", "citations": citations,
+                    "answer": f"不能唯一确定。材料对同一标识 {vc.get('entity')} 给出不同日期：{items}。需解决条件：{vc.get('resolution_condition')}",
+                    "conflict_id": vc.get("id"), "conflict_values": vc.get("values"),
+                    "resolution_condition": vc.get("resolution_condition"),
+                    "limitations": ["并列保留互相冲突的原文日期，不对哪一值正确作判断；需原件/主记录/责任人确认"],
+                })
+                return base
+
+    # 2c) 作者署名 + 最新版本的多问句：分别给出“有/无证据”，不把缺作者猜成姓名。
+    if re.search(r"作者|姓名|author", qlow) and re.search(r"最新|版本|version|current|latest", qlow):
+        parts: list[str] = []
+        citations: list[dict[str, Any]] = []
+        resolved_ids: list[str] = []
+        authors = sorted({str(a) for d in docs.values() for a in (d.get("authors") or []) if str(a).strip()})
+        absence_seg = next((s for s in idx["segments"] if re.search(r"(不提供|未提供|未给出|没有提供|未署名|无作者|无法确认).{0,16}(作者|姓名|author)|(作者|姓名|author).{0,16}(不提供|未提供|未给出|未署名|未记录)", s["text"], re.I)), None)
+        if authors:
+            parts.append("作者姓名：" + "、".join(authors) + "（元数据显式作者字段）。")
+            for did, d in docs.items():
+                if d.get("authors"):
+                    c = _find_text_citation(idx, docs, did)
+                    if c:
+                        c["evidence_scope"] = "author_metadata_document"
+                        citations.append(c)
+                        resolved_ids.append(did)
+                    break
+        elif absence_seg:
+            c = _citation(docs, absence_seg["doc_id"], absence_seg["locator"], absence_seg["text"])
+            c["evidence_scope"] = "explicit_author_non_disclosure"
+            citations.append(c)
+            parts.append(f"作者姓名：材料明确未披露作者署名（`{c.get('source_relpath')}` 的 {absence_seg['locator']}：“{absence_seg['text'].strip()}”），不能从文件名、设备或机构推断。")
+        else:
+            parts.append("作者姓名：当前索引没有作者字段或明确署名，无法给出。")
+        edges = vmap.get("edges", [])
+        chains = vmap.get("chains", [])
+        latest_ids = sorted({c["latest_doc_id"] for c in chains if c.get("latest_doc_id")})
+        if not latest_ids and edges:
+            targets = {e["to"] for e in edges}
+            latest_ids = sorted(t for t in targets if not any(e["from"] == t for e in edges))
+        latest_part = ""
+        if len(latest_ids) == 1:
+            lid = latest_ids[0]
+            d = docs.get(lid, {})
+            node = vmap.get("nodes", {}).get(lid, {})
+            ver = node.get("version") or d.get("version") or "未登记"
+            als = [a["alias"] for a in idx["aliases"] if a["doc_id"] == lid]
+            incoming = [e for e in edges if e["to"] == lid]
+            latest_part = f"最新实验正文版本：`{d.get('source_relpath') or d.get('library_relpath')}`（版本 {ver}" + (f"，别名 {'、'.join(als)}" if als else "") + "）。"
+            c_doc = _find_text_citation(idx, docs, lid)
+            if c_doc:
+                c_doc["evidence_scope"] = "latest_version_document"
+                citations.append(c_doc)
+                resolved_ids.append(lid)
+            if incoming:
+                e = incoming[0]
+                ev = (e.get("evidence") or [{}])[0]
+                c_reg = _evidence_citation(idx, docs, ev, lid)
+                if c_reg:
+                    c_reg["evidence_scope"] = "latest_version_registry_evidence"
+                    citations.append(c_reg)
+                old_d = docs.get(e["from"], {})
+                ef = ev.get("fields") if isinstance(ev.get("fields"), dict) else {}
+                reg_bits = ""
+                if ef:
+                    reg_bits = f"（登记 work_id={ef.get('work_id', '未记')}；version={ef.get('version', '未记')}；supersedes={ef.get('supersedes', '未记')}）"
+                latest_part += f" 判定依据：`{ev.get('source')}` 的 {ev.get('locator')}：“{ev.get('quote')}”{reg_bits}确认它替代 {e['from']}（`{old_d.get('source_relpath')}`，版本 {old_d.get('version') or '未登记'}）。"
+                latest_part += " 登记表/行政说明用于确认替代关系；mtime 不参与判定。"
+            else:
+                latest_part += " 未发现明确替代边；仅列为无入边节点，不能据此确认最新。"
+            parts.append(latest_part)
+        elif len(latest_ids) > 1:
+            parts.append("最新版本：存在多个未被替代的候选（" + "、".join(latest_ids) + "），不擅自择一。")
+        else:
+            parts.append("最新版本：未发现明确版本链或替代证据，不能确定最新版。")
+        dedup: list[dict[str, Any]] = []
+        for c in citations:
+            if not any(x.get("doc_id") == c.get("doc_id") and x.get("locator") == c.get("locator") and x.get("quote") == c.get("quote") for x in dedup):
+                dedup.append(c)
+        base.update({
+            "status": "answered" if dedup else "insufficient_evidence",
+            "answer_type": "multi_part", "answer": " ".join(parts), "citations": dedup,
+            "resolved_doc_ids": sorted(set(resolved_ids)),
+            "parts": {"authors": {"names": authors, "disclosed": bool(authors), "explicit_non_disclosure": bool(absence_seg)}},
+            "limitations": ["作者信息只认显式字段或明确的未提供声明；缺证据不推断姓名", "最新版只按登记/行政明确版本边，不按时间戳"],
+        })
         return base
 
     # 3) 版本差异/最新版问题：只使用明确版本边和实际文本差异。
@@ -351,15 +617,59 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
             else:
                 base.update({"status": "ambiguous" if len(chains) > 1 else "insufficient_evidence", "answer_type": "version", "answer": f"发现 {len(chains)} 条候选版本链，请在问题中指明文档名/别名以便准确匹配；未擅自选择。" if len(chains) > 1 else "未找到与问题对应的版本链。", "limitations": ["多版本链时需指明对象"]})
                 return base
+        def _label(did: str) -> str:
+            d = docs.get(did, {})
+            return f"{did}（{d.get('source_relpath') or '原始路径未记录'}，版本 {d.get('version') or '未登记'}）"
+
+        def _delta_text(dd: dict[str, Any]) -> str:
+            changes = dd.get("numeric_changes") or []
+            if not changes:
+                return ""
+            items = []
+            for c in changes[:6]:
+                unit = (" " + c.get("unit")) if c.get("unit") else ""
+                items.append(f"{c.get('old_line')} → {c.get('new_line')}（{c.get('before')} → {c.get('after')}，Δ {c.get('delta'):+g}{unit}）")
+            return "可核对数值变化（差值=后-前）：" + "；".join(items) + "。"
+
+        def _edge_citations(e: dict[str, Any], dd: dict[str, Any]) -> list[dict[str, Any]]:
+            ev = (e.get("evidence") or [{}])[0]
+            cs: list[dict[str, Any]] = []
+            c_reg = _evidence_citation(idx, docs, ev, e["to"])
+            if c_reg:
+                c_reg["evidence_scope"] = "version_registry_or_admin_evidence"
+                cs.append(c_reg)
+            if dd.get("text_available"):
+                for side, snippets, scope in ((e["from"], dd.get("removed_excerpt") or [], "version_before_original_quote"), (e["to"], dd.get("added_excerpt") or [], "version_after_original_quote")):
+                    for snip in snippets[:2]:
+                        c = _find_text_citation(idx, docs, side, snip)
+                        if c and not any(x["doc_id"] == c["doc_id"] and x["locator"] == c["locator"] for x in cs):
+                            c["evidence_scope"] = scope
+                            cs.append(c)
+            c_doc = _find_text_citation(idx, docs, e["to"])
+            if c_doc and not any(x["doc_id"] == c_doc["doc_id"] and x["locator"] == c_doc["locator"] for x in cs):
+                c_doc["evidence_scope"] = "version_after_document"
+                cs.append(c_doc)
+            if not cs:
+                c_doc = _find_text_citation(idx, docs, e["from"])
+                if c_doc:
+                    c_doc["evidence_scope"] = "version_before_document"
+                    cs.append(c_doc)
+            return cs
+
         if len(chosen_edges) > 1:
-            # 问题同时提到多个不同边的端点时，列出各边摘要。
+            # 问题同时提到多个不同边的端点时，列出各边摘要、数值变化与实际引用。
             summaries = []
-            citations = []
+            citations: list[dict[str, Any]] = []
+            all_changes: list[dict[str, Any]] = []
             for e in chosen_edges:
                 dd = next((x for x in diffs if x["from"] == e["from"] and x["to"] == e["to"]), {})
-                summaries.append(f"{e['from']}→{e['to']}：新增 {dd.get('added_lines')} 行、删除 {dd.get('removed_lines')} 行")
-                citations.append(_citation(docs, e["to"], "version_diffs.json", f"{e['from']} → {e['to']}"))
-            base.update({"status": "answered", "answer_type": "version", "citations": citations, "answer": "明确版本关系的实际差异摘要：" + "；".join(summaries) + "。详细增删行见 version_diffs.json。", "limitations": ["仅报告明确版本边；不做语义润色"]})
+                extra = _delta_text(dd)
+                summaries.append(f"{_label(e['from'])}→{_label(e['to'])}：新增 {dd.get('added_lines')} 行、删除 {dd.get('removed_lines')} 行" + (("；" + extra) if extra else ""))
+                all_changes.extend(dd.get("numeric_changes") or [])
+                for c in _edge_citations(e, dd):
+                    if not any(x["doc_id"] == c["doc_id"] and x["locator"] == c["locator"] for x in citations):
+                        citations.append(c)
+            base.update({"status": "answered", "answer_type": "version", "citations": citations, "numeric_changes": all_changes, "answer": "明确版本关系的实际差异摘要：" + "；".join(summaries) + "。完整 unified diff 见 manifests/version_diffs.json。", "limitations": ["仅报告明确版本边；不做语义润色；数值变化由原文增删行计算"]})
             return base
         e = chosen_edges[0]
         dd = next((x for x in diffs if x["from"] == e["from"] and x["to"] == e["to"]), None)
@@ -367,18 +677,24 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
             base.update({"answer": "存在版本边但缺少对应实际文本差异记录。", "limitations": ["不补造差异"]})
             return base
         ev = (e.get("evidence") or [{}])[0]
-        c1 = _citation(docs, e["to"], "version_diffs.json", f"{e['from']} → {e['to']}")
-        c2 = _citation(docs, ev.get("source_doc") or next((key for key,val in vmap.get("nodes",{}).items() if ev.get("source_sha256") and val.get("sha256")==ev.get("source_sha256")),e["to"]), ev.get("locator") or "admin-note", ev.get("quote") or "版本替代说明")
-        if ev.get("source"):
-            c2["evidence_source"] = ev["source"]
-        c1.update({"derived":True,"locator":"manifests/version_diffs.json","pair":[e['from'],e['to']],"source_hashes":[vmap['nodes'][key]['sha256'] for key in (e['from'],e['to'])]})
         added = "；".join(dd.get("added_excerpt") or [])[:420]
         removed = "；".join(dd.get("removed_excerpt") or [])[:420]
+        delta_text = _delta_text(dd)
+        ef = ev.get("fields") if isinstance(ev.get("fields"), dict) else {}
+        basis = f"判定依据：`{ev.get('source','行政说明')}` 的 {ev.get('locator','')}：“{ev.get('quote','')}”"
+        if ef:
+            basis += f"（登记 work_id={ef.get('work_id','未记')}；version {ef.get('version','未记')}；supersedes={ef.get('supersedes','未记')}）"
+        basis += "；版本先后只按显式登记/替代说明，不用 mtime。"
         if dd.get("text_available"):
-            answer = f"依据 {ev.get('source','行政说明')} {ev.get('locator','')}：“{ev.get('quote','')}”。比较实际抽取文本，{e['from']} → {e['to']} 新增 {dd['added_lines']} 行、删除 {dd['removed_lines']} 行，相似度 {dd['similarity']}。新增要点摘录：{added or '（无新增行）'}；删除要点摘录：{removed or '（无删除行）'}。完整 unified diff 见 `manifests/version_diffs.json`。"
+            answer = f"{basis} 实际文本比较 {_label(e['from'])} → {_label(e['to'])}：新增 {dd['added_lines']} 行、删除 {dd['removed_lines']} 行，相似度 {dd['similarity']}。{delta_text}新增摘录：{added or '（无新增行）'}；删除摘录：{removed or '（无删除行）'}。完整 unified diff 见 `manifests/version_diffs.json`（numeric_changes 给出数值差）。"
         else:
-            answer = f"依据明确版本说明，{e['from']} 被 {e['to']} 替代；至少一方无可用文本，未编造行级差异，详见 version_diffs.json 的限制。"
-        base.update({"status": "answered", "answer_type": "version", "citations": [c1, c2], "answer": answer, "resolved_doc_ids": [e["from"], e["to"]], "limitations": ["差异为实际抽取文本的行级比较；非语义结论"]})
+            answer = f"{basis} {_label(e['from'])} 被 {_label(e['to'])} 替代；至少一方无可用文本，未编造行级差异，详见 version_diffs.json 的限制。"
+        base.update({
+            "status": "answered", "answer_type": "version", "citations": _edge_citations(e, dd), "answer": answer,
+            "resolved_doc_ids": [e["from"], e["to"]], "numeric_changes": dd.get("numeric_changes") or [],
+            "decision_basis": dd.get("decision_basis") or {"evidence": e.get("evidence", [])},
+            "limitations": ["差异为实际抽取文本的行级比较；数值变化由适配的增删行计算；不做超出来源的语义外推"],
+        })
         return base
 
     # 4) 表格计数：按检索确定的表格，数据行=定位行减表头；只对表格实际行计数。
@@ -436,6 +752,44 @@ def answer_question(question: str, out: Path, db_path: Path | None = None) -> di
         limitations.extend(warn)
     base.update({"status": "answered", "answer_type": "extractive_text", "citations": citations, "resolved_doc_ids": sorted({h["doc_id"] for h in selected}), "answer": answer, "limitations": limitations})
     return base
+
+
+def _finalize_answer(answer: dict[str, Any], docs: dict[str, Any]) -> dict[str, Any]:
+    """逐引用补齐原始路径、版本、坐标、原文、哈希与证据范围。"""
+    cits = [c for c in answer.get("citations", []) if isinstance(c, dict)]
+    for c in cits:
+        d = docs.get(c.get("doc_id"))
+        if d:
+            c.setdefault("source_relpath", d.get("source_relpath") or "")
+            c.setdefault("library_relpath", d.get("library_relpath") or "")
+            c.setdefault("version", d.get("version") or None)
+            c.setdefault("work_id", d.get("work_id") or None)
+            c.setdefault("sha256", d.get("sha256") or "")
+        if not c.get("evidence_scope"):
+            if c.get("derived"):
+                c["evidence_scope"] = "derived_version_diff_from_original_quotes"
+            elif "evidence_source" in c:
+                c["evidence_scope"] = "registry_or_administrative_evidence"
+            else:
+                c["evidence_scope"] = "indexed_original_quote"
+    answer["evidence_scope"] = {
+        "status": answer.get("status"),
+        "answer_type": answer.get("answer_type"),
+        "original_paths": sorted({c.get("source_relpath") or c.get("path") for c in cits if c.get("source_relpath") or c.get("path")}),
+        "versions": sorted({str(c["version"]) for c in cits if c.get("version") not in (None, "")}),
+        "locators": [c.get("locator") for c in cits if c.get("locator")],
+        "quotes": [c.get("quote") for c in cits if c.get("quote")],
+        "quote_count": sum(1 for c in cits if c.get("quote")),
+        "limits": answer.get("limitations", []),
+        "note": "引用范围仅限所列落库原文/登记/派生差异；未涵盖的材料不作断言",
+    }
+    return answer
+
+
+def answer_question(question: str, out: Path, db_path: Path | None = None) -> dict[str, Any]:
+    db = db_path or (out / "index" / "library.sqlite")
+    answer = _answer_question_core(question, out, db)
+    return _finalize_answer(answer, load_index(db)["docs"])
 
 
 def _extract_questions(case: dict[str, Any], policy: dict[str, Any], out: Path) -> list[dict[str, str]]:
@@ -510,6 +864,10 @@ def enrich_search(
     metadata = core.read_json(manifests / "metadata.json") if (manifests / "metadata.json").exists() else {}
     db_path = out / "index" / "library.sqlite"
     counts = build_index(db_path, docs, segments, aliases, notes, versions.get("edges", []), metadata)
+    value_conflicts = detect_value_conflicts(load_index(db_path))
+    core.dump_json(manifests / "value_conflicts.json", {"schema": 1, "basis": "同一标识符在不同原文段落/来源出现不同日期；仅基于真实抽取文本，未擅自取舍", "conflicts": value_conflicts})
+    result["value_conflicts"] = value_conflicts
+    result["summary"]["value_conflicts"] = len(value_conflicts)
     questions = _extract_questions(case, policy, out)
     qa_rows = [answer_question(q["question"], out, db_path) | {"question_source": q["question_source"]} for q in questions]
     source_questions=case.get("questions",[])
@@ -534,7 +892,7 @@ def enrich_search(
     result["summary"]["qa_questions"] = len(qa_rows)
     result["summary"]["qa_answered"] = sum(1 for x in qa_rows if x["status"] == "answered")
     result["summary"]["index_segments"] = counts["segments"]
-    for a in ("index/library.sqlite", "qa_results.json", "search_results.json"):
+    for a in ("index/library.sqlite", "qa_results.json", "search_results.json", "manifests/value_conflicts.json"):
         if a not in result["artifacts"]:
             result["artifacts"].append(a)
     result.setdefault("capabilities_added", []).append(f"检索问答：建立 {counts['segments']} 个正文片段与别名/说明索引，回答 {sum(1 for x in qa_rows if x['status']=='answered')}/{len(qa_rows)} 个工单问题并附引用")

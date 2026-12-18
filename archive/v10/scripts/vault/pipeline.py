@@ -261,6 +261,28 @@ def run(
             }
         )
 
+    # 逐原路径保留权限/留存/出处：重复内容只落一份，但每个来源的登记留存与权限仍独立可查。
+    material_access = {}
+    for m in case.get("materials", []) if isinstance(case.get("materials"), list) else []:
+        if isinstance(m, dict) and m.get("path"):
+            material_access[core.normalize_deny_pattern(m.get("path"))] = str(m.get("access") or "read")
+    placements = policy.get("placements", {}) if isinstance(policy.get("placements"), dict) else {}
+    file_by_doc = {r["doc_id"]: r for r in files_rows}
+    for e in entries:
+        rule = placements.get(e["source_relpath"]) if isinstance(placements.get(e["source_relpath"]), dict) else None
+        e["access"] = material_access.get(e["source_relpath"], "read")
+        e["access_basis"] = "case.materials" if e["source_relpath"] in material_access else "default_authorized_read"
+        e["access_scope"] = policy.get("access_scope", "未指定")
+        doc_ret = (file_by_doc.get(e["doc_id"]) or {}).get("retention")
+        if rule and isinstance(rule.get("retention"), str) and rule.get("retention").strip():
+            e["retention"] = rule["retention"]
+            e["retention_basis"] = "placement_rule"
+            e["placement_source"] = rule.get("source")
+        else:
+            e["retention"] = doc_ret
+            e["retention_basis"] = "shared_document_copy" if not e["is_canonical_source"] else "policy_or_default"
+            e["placement_source"] = None
+
     blocking = [i for i in issues if i.get("severity") == "blocking"]
     warnings.extend(i["message"] for i in issues if i.get("severity") == "warning")
     all_verified = bool(docs) and len(verified_docs) == len(docs)
@@ -313,6 +335,8 @@ def run(
         "policy_source": policy_meta["source"],
         "policy_sha256": policy_meta.get("source_sha256"),
         "policy_template_dirs": policy_meta.get("template_dirs"),
+        "denied_paths": policy_meta.get("denied_paths", policy.get("deny_read", [])),
+        "deny_evidence": policy_meta.get("deny_evidence", policy.get("deny_evidence", [])),
         "access_scope": policy.get("access_scope"),
         "retention_default": core.retention_for(policy, "__default__") if isinstance(policy.get("retention"), dict) else policy.get("retention"),
         "instructions_excerpt": (task_text[:1500] if task_text else None),
@@ -411,6 +435,10 @@ def run(
         from . import handoff
 
         result = handoff.enrich_handoff(result, out, operations)
+    # output_contract 顶层字段用真实盘点/问答/冲突/操作证据填充；不只在末尾补空壳。
+    from . import contract
+
+    result = contract.apply_contract(result, case, policy, out, inventory, entries, operations, issues)
     journal("stage_completed", stage="analysis_archive_and_verify", status=result.get("status"), artifacts=len(result.get("artifacts", [])))
 
     # enrichment 可能发现问题；重新计算有限的状态（不覆盖下游明确的 partial）。
@@ -421,32 +449,6 @@ def run(
     result["uncertainty"] = list(dict.fromkeys(list(result.get("uncertainty", [])) + warnings))
     core.dump_jsonl(manifests / "operations.jsonl", operations)
     core.dump_json(manifests / "issues.json", issues)
-    contract=case.get("output_contract",{})
-    if isinstance(contract,dict):
-        required=contract.get("properties",contract)
-        def contract_type(key):
-            spec=required.get(key)
-            return spec.get("type") if isinstance(spec,dict) else spec
-        if contract_type("conflicts")=="array" and isinstance(result.get("conflicts"),dict):
-            result["conflict_summary"]=result.pop("conflicts")
-            detailed=core.read_json(manifests/"conflicts.json") if (manifests/"conflicts.json").is_file() else {}
-            result["conflicts"]=[{"kind":kind,"evidence":item} for kind in ("same_name_conflicts","near_duplicates") for item in detailed.get(kind,[])]
-            result["conflicts"]+=result.get("register_issues",[])+result.get("versions",{}).get("ambiguities",[])
-        if "alias_map" in required:
-            amap={}
-            for rec in result.get("aliases",[]):
-                if isinstance(rec,dict) and rec.get("alias"):amap.setdefault(rec["alias"],[]).append(rec["doc_id"])
-            result["alias_map"]=result.get("aliases",[]) if contract_type("alias_map")=="array" else amap
-        lookup={e["source_relpath"]:e for e in result.get("entries",[])}
-        inventory=[{**i,**lookup.get(i.get("path"),{})} for i in inventory]
-        defaults={"inventory":inventory,"conflicts":[i for i in issues if "conflict" in str(i).lower() or "冲突" in str(i)],
-                  "recovery_log":[op for op in operations if any(x in str(op).lower() for x in ("recover","restore","恢复"))],
-                  "answers":result.get("qa",{}).get("answers",[]) if isinstance(result.get("qa"),dict) else []}
-        for key,val in defaults.items():
-            if key in required and not result.get(key):result[key]=val
-        if "answers" in required and case.get("questions") and not result.get("answers"):
-            result["status"]="partial"
-            result["uncertainty"].append("逐问答案仍须结合落库材料复核补写")
     core.dump_json(out / "result.json", result)
     core.dump_jsonl(manifests / "operations.jsonl", operations)
     report = render_report(result)

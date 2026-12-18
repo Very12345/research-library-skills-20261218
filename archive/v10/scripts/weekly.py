@@ -75,6 +75,11 @@ def build_parser() -> argparse.ArgumentParser:
         audit.add_argument("--output", default="/app/output")
         audit.add_argument("--input", default="/input", help="可选，仅用于记录；不重新读取语料")
         audit.add_argument("--report", default=None)
+        fin = sub.add_parser("finalize", help="Agent 修订后的一键最终复核/收尾：同步答案→回查引用→重建归档/恢复/索引→刷新校验和与验收")
+        fin.add_argument("--output", default="/app/output")
+        fin.add_argument("--work", default="/app/work")
+        fin.add_argument("--prefer", choices=["auto", "result", "qa"], default="auto", help="result.answers 与 qa_results 不同时优先哪份（auto 按修改时间）")
+        fin.add_argument("--check-only", action="store_true", help="只读核验，不写任何文件")
     return parser
 
 
@@ -142,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
         report = handoff.audit_handoff(Path(args.output), include_deliverables=True, report_path=rep, write_markdown=True)
         print(json.dumps({"ok": report["ok"], "verdict": report["verdict"], "failed_checks": report["failed_checks"], "limitations": report["limitations"], "report": str(rep)}, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 2
+    if args.command == "finalize":
+        from vault import finalize
+
+        report = finalize.finalize_output(Path(args.output), Path(args.work), prefer=args.prefer, check_only=args.check_only)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 2
     try:
         summary = pipeline.run(
             input_root=args.input,

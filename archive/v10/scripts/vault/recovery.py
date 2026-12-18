@@ -93,7 +93,7 @@ def rebuild_from_tree(
         if qa_path and qa_path.is_file():
             probes += [q["question"] for q in core.read_json(qa_path).get("questions", [])][:8]
         probes += [d.get("title") or "" for d in docs if d.get("title")][:3]
-        probes += [a["alias"] for a in aliases[:3]]
+        probes += [a["alias"] for a in aliases[:20]]
         probes = list(dict.fromkeys(p for p in probes if p))
         parity: list[dict[str, Any]] = []
         for probe in probes:
@@ -105,6 +105,23 @@ def rebuild_from_tree(
                 report["differences"].append(f"query_top_docs_mismatch:{probe[:40]}")
             parity.append({"probe": probe, "baseline_top_docs": top_a, "rebuilt_top_docs": top_b, "same": top_a == top_b})
         report["query_parity"] = parity
+        # 工单明确要求的别名检索回环：逐别名比较原索引与恢复后重建索引的 top 文档集合。
+        alias_parity: list[dict[str, Any]] = []
+        for a in aliases[:50]:
+            alias = a["alias"]
+            ha = retrieval.search_index(baseline, alias, limit=5)["hits"]
+            hb = retrieval.search_index(db_path, alias, limit=5)["hits"]
+            top_a = [h["doc_id"] for h in ha]
+            top_b = [h["doc_id"] for h in hb]
+            same = top_a == top_b and a["doc_id"] in top_b
+            if not same:
+                report["differences"].append(f"alias_query_mismatch:{alias}")
+            alias_parity.append({
+                "alias": alias, "expected_doc_id": a["doc_id"], "baseline_top_docs": top_a,
+                "rebuilt_top_docs": top_b, "same": top_a == top_b, "expected_doc_hit": a["doc_id"] in top_b,
+            })
+        report["alias_search_parity"] = alias_parity
+        report["alias_parity_ok"] = all(x["same"] and x["expected_doc_hit"] for x in alias_parity)
     else:
         report["baseline_available"] = False
         report["warnings"].append("原索引不可用；已依据恢复目录与清单重建，但无法做旧库查询对照")
@@ -140,9 +157,12 @@ def enrich_recovery(
         "counts": report.get("rebuilt_counts"),
         "differences": report.get("differences", []),
         "baseline_available": report.get("baseline_available"),
+        "alias_parity_ok": report.get("alias_parity_ok"),
+        "alias_probe_count": len(report.get("alias_search_parity", [])),
     }
     result["summary"]["recovery_index_ok"] = report["ok"]
     result["summary"]["recovery_index_docs"] = (report.get("rebuilt_counts") or {}).get("docs", 0)
+    result["summary"]["recovery_alias_parity_ok"] = report.get("alias_parity_ok")
     for a in ("recovery/reindex.sqlite", "recovery/index_audit.json"):
         if a not in result["artifacts"]:
             result["artifacts"].append(a)

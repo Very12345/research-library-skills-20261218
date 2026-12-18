@@ -75,6 +75,7 @@ def enrich_hardening(
     empty_files = [e["source_relpath"] for e in entries if e.get("size") == 0]
     truncated = [r["doc_id"] for r in extraction if r.get("truncated")]
     non_ok = [{"doc_id": r["doc_id"], "library_relpath": r["library_relpath"], "status": r["status"], "warnings": r.get("warnings", [])} for r in extraction if r["status"] != "ok"]
+    value_conflicts = core.read_json(manifests / "value_conflicts.json").get("conflicts", []) if (manifests / "value_conflicts.json").is_file() else []
     doc_conflicts = {
         "schema": 1,
         "candidate_only_notice": "near_duplicates 只是候选；exact_duplicate_groups 才是内容相同事实；冲突未被自动合并",
@@ -82,6 +83,7 @@ def enrich_hardening(
         "exact_duplicate_groups": result.get("duplicates", []),
         "same_name_conflicts": same_name_conflicts,
         "near_duplicates": near[:100],
+        "value_conflicts": value_conflicts,
         "empty_files": empty_files,
         "truncated_extraction_doc_ids": truncated,
         "extraction_not_ok": non_ok,
@@ -93,12 +95,14 @@ def enrich_hardening(
         "exact_duplicate_groups": len(result.get("duplicates", [])),
         "same_name_conflicts": len(same_name_conflicts),
         "near_duplicate_candidates": len(near),
+        "value_conflicts": len(value_conflicts),
         "empty_files": len(empty_files),
         "truncated_extractions": len(truncated),
         "extraction_non_ok": len(non_ok),
     }
     result["summary"]["same_name_conflicts"] = len(same_name_conflicts)
     result["summary"]["near_duplicate_candidates"] = len(near)
+    result["summary"]["value_conflicts"] = len(value_conflicts)
     result["summary"]["empty_files"] = len(empty_files)
     if "manifests/conflicts.json" not in result["artifacts"]:
         result["artifacts"].append("manifests/conflicts.json")

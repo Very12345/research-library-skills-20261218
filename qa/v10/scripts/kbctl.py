@@ -8,6 +8,7 @@ and output directories.  It has no network code path.
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import difflib
 import fnmatch
@@ -272,6 +273,13 @@ def _resolve_candidate(raw: str, base: Path, roots: list[Path]) -> Path:
 
 
 def _find_root_values(case: dict[str, Any], base: Path) -> list[Path]:
+    """Discover roots only inside the case directory; no global filesystem fallback.
+
+    Explicit root values are authorized only when they resolve to a child of the
+    directory containing case.json.  Using first_value/collect_lists still
+    handles nested workorders, but an absolute path or ../ that escapes the case
+    directory is ignored rather than scanned.
+    """
     roots: list[Path] = []
     keys = (
         "library_root", "materials_root", "corpus_root", "library_dir", "data_root",
@@ -281,8 +289,8 @@ def _find_root_values(case: dict[str, Any], base: Path) -> list[Path]:
     for key in keys:
         value = first_value(case, (key,))
         if isinstance(value, str) and value.strip():
-            p = _resolve_candidate(value.strip(), base, [base, base])
-            if p.is_dir():
+            p = _resolve_candidate(value.strip(), base, [base])
+            if p.is_dir() and is_within(p, base):
                 roots.append(p)
     # A materials/library value can itself be a directory or a list of paths.
     for key in ("materials", "library", "corpus", "data"):
@@ -294,14 +302,11 @@ def _find_root_values(case: dict[str, Any], base: Path) -> list[Path]:
             if raw and not _looks_like_path(raw) and Path(raw).is_absolute():
                 raw = ""
             if raw:
-                p = _resolve_candidate(raw, base, [base, base])
-                if p.is_dir():
+                p = _resolve_candidate(raw, base, [base])
+                if p.is_dir() and is_within(p, base):
                     roots.append(p)
     if not roots:
-        fallback = base
         roots.append(base)
-        if fallback.is_dir() and fallback != base:
-            roots.append(fallback)
     unique: list[Path] = []
     for root in roots:
         try:
@@ -346,17 +351,19 @@ def _extract_doc_entries(case: dict[str, Any], base: Path, roots: list[Path]) ->
     return entries
 
 
-def _discover_files(roots: list[Path], exclude: set[str]) -> list[Path]:
+def _discover_files(roots: list[Path], exclude: set[str], blocked, base) -> list[Path]:
     found: list[Path] = []
     seen: set[str] = set()
+    def skip(path,root):
+        return any(_denied_path_match(rule,path,base) or _denied_path_match(rule,path,root) for rule in blocked)
     for root in roots:
-        if not root.is_dir():
+        if skip(root,root) or not root.is_dir():
             continue
         for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
             current_path = Path(current)
             dirs[:] = sorted(
                 d for d in dirs
-                if d not in IGNORED_DIRS
+                if d not in IGNORED_DIRS and not skip(current_path / d,root)
                 and not (current_path / d).is_symlink()
                 and not (current_path / d).name.startswith(".kb-")
             )
@@ -370,65 +377,159 @@ def _discover_files(roots: list[Path], exclude: set[str]) -> list[Path]:
     return found
 
 
-def _load_permission_policy(case: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    raw = first_value(case, ("permissions", "access_control", "acl", "访问权限"))
+def _add_policy_rule(policy: dict[str, list[Any]], key: str, rule: Any) -> None:
+    key = str(key).replace("\\", "/").strip()
+    if not key:
+        return
+    policy.setdefault(key, []).append(rule)
+
+
+def _load_permission_policy(case: dict[str, Any]) -> tuple[dict[str, list[Any]], str, list[str]]:
+    raw_policies = collect_lists(case, ("permissions", "access_control", "acl", "访问权限"))
     principal = str(
         os.environ.get("KB_PRINCIPAL")
         or first_value(case, ("principal", "requester", "user", "reader", "请求人"))
         or "current_user"
     )
-    policy: dict[str, Any] = {}
-    if isinstance(raw, dict):
-        # Both {path: rule} and {path: {"read": ...}} are accepted.
-        for key, value in raw.items():
-            if str(key).lower() in {"entries", "rules", "documents", "files", "default"}:
-                continue
-            policy[str(key).replace("\\", "/")] = value
-        for nested_key in ("entries", "rules", "documents", "files"):
-            nested = raw.get(nested_key)
-            if isinstance(nested, list):
-                for entry in nested:
-                    if isinstance(entry, dict):
-                        p = entry.get("path") or entry.get("file") or entry.get("id")
-                        if p:
-                            policy[str(p).replace("\\", "/")] = entry
-    elif isinstance(raw, list):
-        for entry in raw:
-            if isinstance(entry, dict):
-                p = entry.get("path") or entry.get("file") or entry.get("id")
+    policy: dict[str, list[Any]] = {}
+    denied_paths: list[str] = []
+
+    def add_entry(entry: dict[str, Any]) -> None:
+        p = entry.get("path") or entry.get("file") or entry.get("filepath") or entry.get("file_path") or entry.get("id")
+        if p:
+            _add_policy_rule(policy, str(p), entry)
+
+    for raw in raw_policies:
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                lk = str(key).lower()
+                if lk in {"entries", "rules", "documents", "files"}:
+                    if isinstance(value, list):
+                        for entry in value:
+                            if isinstance(entry, dict):
+                                add_entry(entry)
+                    elif isinstance(value, dict):
+                        for nested_path, nested_rule in value.items():
+                            _add_policy_rule(policy, str(nested_path), nested_rule)
+                    continue
+                if lk == "default":
+                    _add_policy_rule(policy, "*", value)
+                    continue
+                _add_policy_rule(policy, str(key), value)
+        elif isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, dict):
+                    add_entry(entry)
+                elif isinstance(entry, str) and entry.strip():
+                    _add_policy_rule(policy, entry, False)
+    # A root-level denial list is independent of permissions/acl entries and is
+    # merged with every rule before any content open.  Directory entries cover
+    # their complete descendant subtree.
+    for raw in collect_lists(case, (
+        "denied_paths", "denied_files", "blocked_paths", "restricted_paths",
+        "forbidden_paths", "deny_paths", "private_paths", "不可读路径", "禁读路径", "拒绝路径",
+    )):
+        values = raw if isinstance(raw, list) else [raw]
+        for item in values:
+            if isinstance(item, str) and item.strip():
+                denied_paths.append(item.strip())
+            elif isinstance(item, dict):
+                p = item.get("path") or item.get("file") or item.get("dir") or item.get("directory")
                 if p:
-                    policy[str(p).replace("\\", "/")] = entry
-    return policy, principal
+                    denied_paths.append(str(p).strip())
+    denied_paths = list(dict.fromkeys(x.replace("\\", "/").strip() for x in denied_paths if x.replace("\\", "/").strip()))
+    return policy, principal, denied_paths
 
 
-def _rule_for_path(policy: dict[str, Any], path: Path, candidates: list[str]) -> Any:
-    # Exact path first, then directory prefix, then fnmatch patterns.
-    path_posix = str(path).replace("\\", "/")
-    for key, value in policy.items():
-        if key == path_posix or key == str(path):
-            return value
-    for candidate in candidates:
-        for key, value in policy.items():
-            if key == candidate:
-                return value
-            if key.endswith("/") and candidate.startswith(key):
-                return value
-    matches: list[tuple[int, Any]] = []
-    base = path.name
-    for key, value in policy.items():
-        if any(ch in key for ch in "*?[]") and (fnmatch.fnmatch(base, key) or fnmatch.fnmatch(path_posix, key)):
-            matches.append((len(key), value))
-    return sorted(matches, key=lambda item: item[0], reverse=True)[0][1] if matches else None
+def _rules_for_path(policy: dict[str, list[Any]], path: Path, candidates: list[str]) -> list[Any]:
+    """Merge all exact, ancestor-directory, and glob rules that cover a path."""
+    path_posix = os.path.normpath(str(path)).replace("\\", "/")
+    norm_candidates = []
+    for candidate in candidates + [str(path), path_posix]:
+        c = str(candidate).replace("\\", "/").strip()
+        if c.startswith("./"):
+            c = c[2:]
+        norm_candidates.append(c)
+    matched: list[Any] = []
+    for raw_key, rules in policy.items():
+        key = str(raw_key).replace("\\", "/").strip()
+        if key.startswith("./"):
+            key = key[2:]
+        hit = False
+        if any(ch in key for ch in "*?[]"):
+            hit = any(fnmatch.fnmatch(c, key) or fnmatch.fnmatch(path.name, key) for c in norm_candidates if c)
+        else:
+            prefix = key.rstrip("/")
+            for c in norm_candidates:
+                if c == key or c == prefix or c.startswith(prefix + "/"):
+                    hit = True
+                    break
+                # On Windows a drive-letter absolute key needs case-insensitive
+                # prefix matching while POSIX remains exact.
+                if os.name == "nt" and c.lower().startswith(prefix.lower() + "/"):
+                    hit = True
+                    break
+        if hit:
+            matched.extend(rules)
+    return matched
+
+
+def _denied_path_match(entry: str, path: Path, root: Path | None) -> str | None:
+    """Return a reason if a denied_paths entry covers this file or directory subtree."""
+    raw = str(entry).replace("\\", "/").strip()
+    if not raw:
+        return None
+    path_posix = os.path.normpath(str(path)).replace("\\", "/")
+    rel = relpath(path, root) if root is not None else path.name
+    rel = rel.replace("\\", "/").lstrip("./")
+    parts = [p for p in rel.split("/") if p]
+    raw_no_dot = raw.lstrip("./") if raw.startswith("./") else raw
+    if any(ch in raw_no_dot for ch in "*?[]"):
+        if fnmatch.fnmatch(path_posix, raw_no_dot) or fnmatch.fnmatch(rel, raw_no_dot) or fnmatch.fnmatch(path.name, raw_no_dot):
+            return "denied_paths_glob"
+        return None
+    # Absolute path entries (POSIX or Windows drive paths) match via subtree.
+    looks_absolute = raw_no_dot.startswith("/") or bool(re.match(r"^[A-Za-z]:/", raw_no_dot))
+    if looks_absolute:
+        target = os.path.normpath(raw_no_dot).replace("\\", "/")
+        target_n = target.rstrip("/")
+        actual_n = path_posix.rstrip("/")
+        cmp_actual, cmp_target = (actual_n.lower(), target_n.lower()) if os.name == "nt" else (actual_n, target_n)
+        if cmp_actual == cmp_target or cmp_actual.startswith(cmp_target + "/"):
+            return "denied_paths_subtree" if cmp_actual != cmp_target else "denied_paths_exact"
+        return None
+    target = raw_no_dot.rstrip("/")
+    if not target:
+        return None
+    if rel == target:
+        return "denied_paths_exact"
+    if rel.startswith(target + "/"):
+        return "denied_paths_subtree"
+    # A bare directory/file name in denied_paths applies at any depth, and a
+    # directory name covers every descendant even when nested under another dir.
+    if "/" not in target:
+        if path.name == target or target in parts:
+            return "denied_paths_subtree" if path.name != target else "denied_paths_exact"
+    return None
 
 
 def _rule_denies(rule: Any, principal: str) -> tuple[bool, str]:
     if rule is None:
         return False, "no_explicit_rule"
+    if isinstance(rule, list):
+        for one in rule:
+            denied, code = _rule_denies(one, principal)
+            if denied:
+                return True, code
+        return False, "no_denying_rule"
     if isinstance(rule, bool):
         return (not rule), "explicit_boolean"
     if isinstance(rule, str):
         word = norm(rule)
-        if word in {"deny", "denied", "restricted", "denied_read", "forbid", "no", "false", "禁读", "受限", "拒绝", "无权限"}:
+        if word in {
+            "deny", "denied", "restricted", "denied_read", "deny_read", "read_denied", "no_read",
+            "forbid", "forbidden", "blocked", "private", "no", "false", "禁读", "受限", "拒绝", "无权限",
+        }:
             return True, "explicit_deny"
         return False, "explicit_allow"
     if isinstance(rule, dict):
@@ -462,7 +563,9 @@ def _rule_denies(rule: Any, principal: str) -> tuple[bool, str]:
     return False, "rule_allows"
 
 
-def permission_preflight(path: Path, policy: dict[str, Any], principal: str, root: Path | None = None) -> dict[str, Any]:
+def permission_preflight(path: Path, policy: dict[str, list[Any]], principal: str, root: Path | None = None,
+                         doc_entry: dict[str, Any] | None = None,
+                         denied_paths: list[str] | None = None) -> dict[str, Any]:
     """Inspect metadata only.  No document bytes are opened in this function."""
     report: dict[str, Any] = {
         "path": str(path), "principal": principal, "checked_before_read": True,
@@ -484,14 +587,33 @@ def permission_preflight(path: Path, policy: dict[str, Any], principal: str, roo
     if not stat.S_ISREG(st.st_mode):
         report["reason"] = "not_regular_file"
         return report
+    # Hard denials are evaluated first.  No allow rule, document metadata flag,
+    # or explicit principal permission can override them.
+    for denied_entry in denied_paths or []:
+        hard_code = _denied_path_match(denied_entry, path, root)
+        if hard_code:
+            report["policy_code"] = hard_code
+            report["reason"] = hard_code
+            report["denied_by"] = "denied_paths"
+            return report
     candidates = [path.name]
     if root is not None:
         candidates.extend([relpath(path, root), str(path).replace("\\", "/")])
-    rule = _rule_for_path(policy, path, candidates)
-    denied, code = _rule_denies(rule, principal)
-    report["policy_code"] = code
-    if denied:
-        report["reason"] = code
+    rules = _rules_for_path(policy, path, candidates)
+    # per-document material metadata participates in the same deny-first merge.
+    if isinstance(doc_entry, dict):
+        rules.append(doc_entry)
+    elif doc_entry is not None:
+        rules.append(doc_entry)
+    denial_codes: list[str] = []
+    for rule in rules:
+        denied, code = _rule_denies(rule, principal)
+        if denied:
+            denial_codes.append(code)
+    report["policy_code"] = denial_codes[0] if denial_codes else ("no_explicit_rule" if not rules else "allow_rules_only")
+    report["policy_rule_count"] = len(rules)
+    if denial_codes:
+        report["reason"] = denial_codes[0]
         return report
     mode = stat.S_IMODE(st.st_mode)
     if not (mode & 0o444):
@@ -521,25 +643,6 @@ def _doc_meta(doc_entry: dict[str, Any] | None, path: Path, root: Path | None) -
     return meta
 
 
-
-def workorder_denials(case):
-    """Explicit restrictions override all defaults and metadata."""
-    blocked=set()
-    def visit(x):
-        if isinstance(x,list):
-            for v in x:visit(v)
-        elif isinstance(x,dict):
-            for key in ('denied_paths','deny_read','blocked_paths','restricted_paths'):
-                values=x.get(key,[])
-                if isinstance(values,str):values=[values]
-                if isinstance(values,list):blocked.update(p for p in values if isinstance(p,str))
-            if any(str(x.get(key,'')).lower() in ('denied','restricted','no_access','forbidden','deny','false','禁读','无权限') for key in ('access','permission','readable','allow_read')):
-                for key in ('path','relative_path','file_path','source_path','file'):
-                    if isinstance(x.get(key),str):blocked.add(x[key])
-            for v in x.values():visit(v)
-    visit(case)
-    return {s.replace(chr(92),'/').removeprefix('./').rstrip('/') for s in blocked if s.strip()}
-
 def inventory_documents(case: dict[str, Any], case_path: Path, task_path: Path | None = None) -> dict[str, Any]:
     """Discover and preflight every candidate without leaking denied content."""
     base = case_path.resolve().parent
@@ -548,7 +651,12 @@ def inventory_documents(case: dict[str, Any], case_path: Path, task_path: Path |
     excluded = {os.path.normcase(os.path.abspath(str(case_path.resolve())))}
     if task_path is not None:
         excluded.add(os.path.normcase(os.path.abspath(str(task_path.resolve()))))
-    discovered = _discover_files(roots, excluded)
+    _,_,blocked=_load_permission_policy(case)
+    blocked=list(blocked)
+    for item in explicit:
+        if any(str(item.get(k,"")).lower() in ("forbidden","denied","false","no","deny","restricted") for k in ("read","readable","access","permission")):
+            blocked.append(str(item["path"]))
+    discovered = _discover_files(roots, excluded, blocked, base)
     combined: list[tuple[Path, dict[str, Any] | None]] = []
     seen: set[str] = set()
     for entry in explicit:
@@ -571,12 +679,13 @@ def inventory_documents(case: dict[str, Any], case_path: Path, task_path: Path |
                 found_meta = entry
                 break
         combined.append((p, found_meta))
-    policy, principal = _load_permission_policy(case)
+    policy, principal, denied_paths = _load_permission_policy(case)
     docs: list[dict[str, Any]] = []
     used_ids: dict[str, int] = {}
     for path, entry in combined:
-        # Explicit paths can name an allowed root; otherwise only case parent,
-        # /input and discovered roots are in scope.
+        # Explicit paths can name an allowed child under the case directory;
+        # otherwise only the case parent and its explicitly discovered child
+        # roots are in scope.  There is deliberately no global /input fallback.
         allowed_roots = roots + [base]
         if not any(is_within(path, root) for root in allowed_roots) and path.exists():
             report = {"allowed": False, "reason": "outside_authorized_scope", "checked_before_read": True, "principal": principal}
@@ -594,12 +703,7 @@ def inventory_documents(case: dict[str, Any], case_path: Path, task_path: Path |
             meta["doc_id"] = doc_id
         else:
             used_ids[doc_id] = 1
-        denied=workorder_denials(case)
-        names=[path.as_posix(),relpath(path,base),relpath(path,root) if root else path.name]
-        if any(name.casefold()==b.casefold() or name.casefold().startswith(b.casefold()+'/') for b in denied for name in names):
-            report={"allowed":False,"reason":"explicit_workorder_denial"}
-        else:
-            report = permission_preflight(path, policy, principal, root)
+        report = permission_preflight(path, policy, principal, root, doc_entry=entry, denied_paths=denied_paths)
         exists = path.exists() or path.is_symlink()
         doc: dict[str, Any] = {
             "doc_id": doc_id, "metadata": meta, "source_path": str(path),
@@ -946,6 +1050,15 @@ GLOSSARY: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("指标", "度量"), ("indicator", "metric", "measure")),
     (("温度计",), ("thermometer",)),
     (("剂量反应", "剂量效应"), ("dose-response", "dose-response relationship")),
+    (("均值", "平均值", "平均数"), ("mean", "average")),
+    (("不确定度",), ("uncertainty",)),
+    (("更正", "勘误", "修正"), ("corrected", "correction", "erratum")),
+    (("改变", "变化", "差值"), ("change", "difference", "delta")),
+    (("上一版", "前一版", "旧版"), ("previous version", "prior version", "earlier version")),
+    (("初稿",), ("draft", "initial version")),
+    (("重复", "副本", "复印件"), ("duplicate", "copy", "replica")),
+    (("校准",), ("calibration", "calibrated")),
+    (("日期",), ("date",)),
 ]
 CN_DOMAIN_TERMS = sorted({x for pair in GLOSSARY for x in pair[0]}, key=len, reverse=True)
 EN_DOMAIN_TERMS = sorted({x for pair in GLOSSARY for x in pair[1]}, key=len, reverse=True)
@@ -1047,6 +1160,45 @@ def expand_query(query: str, glossary: list[tuple[tuple[str, ...], tuple[str, ..
     return {"base_tokens": tokenize(query), "added_tokens": expansion, "bridges": bridges}
 
 
+def _table_row_context(rec: dict[str, Any], records: list[dict[str, Any]], docs: dict[str, dict[str, Any]],
+                       limit: int = 8) -> list[dict[str, Any]]:
+    """Enrich a table-cell hit with peer cells from the same row (and column)."""
+    out: list[dict[str, Any]] = []
+    row = rec.get("row")
+    if row is None and isinstance(rec.get("cell"), str):
+        m = re.search(r"(\d+)$", rec["cell"])
+        row = int(m.group(1)) if m else None
+    for peer in records:
+        if peer.get("doc_id") != rec.get("doc_id") or peer.get("evidence_id") == rec.get("evidence_id"):
+            continue
+        peer_row = peer.get("row")
+        if peer_row is None and isinstance(peer.get("cell"), str):
+            m = re.search(r"(\d+)$", peer["cell"])
+            peer_row = int(m.group(1)) if m else None
+        same_row = row is not None and peer_row == row
+        same_col = (rec.get("column") and peer.get("column") == rec.get("column") and
+                    rec.get("doc_id") and peer.get("row") is not None and peer.get("row") != row)
+        if not (same_row or same_col):
+            continue
+        doc = docs.get(peer.get("doc_id", ""), {})
+        item = {
+            "evidence_id": peer["evidence_id"], "doc_id": peer["doc_id"], "locator": peer["locator"],
+            "quote": peer.get("text", ""), "title": doc.get("title", peer["doc_id"]),
+            "version": doc.get("version"), "effective_status": doc.get("effective_status", "active"),
+            "eligible": doc.get("effective_status", "active") == "active",
+            "relative_path": doc.get("relative_path"), "source_path": doc.get("source_path"),
+            "sha256": doc.get("sha256"), "score": 0.0, "matched_terms": [],
+            "expansion_matched_terms": [], "match_mode": "same_row_context" if same_row else "same_column_context",
+            "duplicate_of": doc.get("duplicate_of"), "matched_aliases": [],
+            "context_relation": "same_row" if same_row else "same_column",
+        }
+        if item not in out:
+            out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def search_index(index: dict[str, Any], query: str, glossary: list[tuple[tuple[str, ...], tuple[str, ...]]] | None = None,
                  include_inactive: bool = False, top_k: int = 10) -> dict[str, Any]:
     docs = {d["doc_id"]: d for d in index.get("documents", [])}
@@ -1120,6 +1272,7 @@ def search_index(index: dict[str, Any], query: str, glossary: list[tuple[tuple[s
             "effective_status": doc.get("effective_status", "active"), "eligible": eligible,
             "relative_path": doc.get("relative_path"), "source_path": doc.get("source_path"),
             "sha256": doc.get("sha256"), "locator": rec["locator"], "quote": rec.get("text", ""),
+            "row": rec.get("row"), "column": rec.get("column"), "cell": rec.get("cell"), "sheet": rec.get("sheet"),
             "score": round(score, 6), "matched_terms": sorted(set(base_overlap)),
             "expansion_matched_terms": sorted(set(added_overlap) - set(base_overlap)),
             "match_mode": "exact_lexical" if set(all_overlap) & set(base_overlap) else "cross_language_expansion",
@@ -1127,8 +1280,17 @@ def search_index(index: dict[str, Any], query: str, glossary: list[tuple[tuple[s
             "matched_aliases": alias_targets.get(rec["doc_id"], []),
         })
     ranked.sort(key=lambda h: (-h["score"], h.get("duplicate_of") is not None, h["doc_id"], h["locator"]))
+    # Table cells are not standalone claims: every CSV/TSV/XLSX hit carries its
+    # same-row peers (e.g. a code cell plus the date/value in that row) so the
+    # caller/Agent can review the relevant context without a second scan.
+    for hit in ranked:
+        peers = _table_row_context(hit, records, docs)
+        if peers:
+            hit["same_row_context"] = [p for p in peers if p.get("context_relation") == "same_row"]
+            hit["same_column_context"] = [p for p in peers if p.get("context_relation") == "same_column"]
     return {"query": query, "expanded_terms": added_terms, "bridges": expansion["bridges"],
             "alias_matches": sorted({a for vals in alias_targets.values() for a in vals}),
+            "alias_target_doc_ids": sorted(alias_targets),
             "hits": ranked[:top_k], "excluded_inactive": excluded if LEVEL >= 2 else 0}
 
 
@@ -1149,6 +1311,7 @@ def _public_doc(doc: dict[str, Any]) -> dict[str, Any]:
         "aliases", "language", "role", "authors", "year", "doi", "tags", "family", "is_governance",
         "size", "sha256", "format", "extraction", "units_count", "duplicate_of", "duplicate_group",
         "paths", "parent_docs", "child_docs", "version_id", "governance_actions", "extraction_status",
+        "work_id", "retention", "registry_evidence", "inherits_status_from", "duplicate_status_source",
     ):
         if key in doc:
             out[key] = doc[key]
@@ -1305,11 +1468,171 @@ def _structured_governance(case: dict[str, Any], docs: list[dict[str, Any]]) -> 
     return alias_map, events, superseded, active_hint, supersedes_links
 
 
+def _table_governance_rows(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract a header-addressed governance table from CSV/TSV evidence units."""
+    if doc.get("extraction_status") != "ok" or doc.get("format") not in {"csv", "tsv"}:
+        return []
+    by_row: dict[int, dict[str, dict[str, Any]]] = {}
+    for unit in doc.get("units", []):
+        try:
+            row = int(unit.get("row"))
+        except (TypeError, ValueError):
+            continue
+        if row <= 1:
+            continue
+        column = norm(unit.get("column") or "")
+        if not column or column.startswith("c") and column[1:].isdigit():
+            continue
+        by_row.setdefault(row, {})[column] = unit
+    if not by_row:
+        return []
+    columns = set().union(*(set(cells) for cells in by_row.values()))
+    if "path" not in columns or not ({"work_id", "version", "supersedes", "alias", "status"} & columns):
+        return []
+    rows: list[dict[str, Any]] = []
+    for row_no in sorted(by_row):
+        cells = by_row[row_no]
+        if "path" not in cells or not cells["path"].get("text", "").strip():
+            continue
+        rows.append({
+            "row": row_no, "columns": sorted(columns),
+            "cells": {col: {"text": u["text"], "locator": u["locator"], "column": col}
+                      for col, u in cells.items()},
+        })
+    return rows
+
+
+def _is_governance_table_doc(doc: dict[str, Any]) -> bool:
+    return bool(_table_governance_rows(doc))
+
+
+def _mine_table_governance(docs: list[dict[str, Any]], alias_map: dict[str, str]) -> tuple[list[dict[str, Any]], set[str], set[str], set[tuple[str, str]]]:
+    """Parse path/work_id/version/supersedes/alias registry rows with cell coordinates."""
+    events: list[dict[str, Any]] = []
+    superseded: set[str] = set()
+    active_hint: set[str] = set()
+    links: set[tuple[str, str]] = set()
+    version_index: dict[tuple[str, str], dict[str, Any]] = {}
+    path_index: dict[str, dict[str, Any]] = {}
+    for doc in docs:
+        if doc.get("access") == "allowed" and doc.get("extraction_status") == "ok":
+            path_index[norm(doc.get("relative_path", ""))] = doc
+    parsed_rows: list[dict[str, Any]] = []
+    for registry in docs:
+        if registry.get("access") != "allowed" or registry.get("extraction_status") != "ok":
+            continue
+        for row in _table_governance_rows(registry):
+            cells = row["cells"]
+            target = path_index.get(norm(cells["path"]["text"]).lstrip("./"))
+            if target is None:
+                # Basename fallback is allowed only when unique.
+                candidates = [d for d in docs if d.get("access") == "allowed" and
+                              Path(d.get("relative_path", "")).name == Path(cells["path"]["text"]).name]
+                if len(candidates) == 1:
+                    target = candidates[0]
+            row_evidence = [{
+                "doc_id": registry["doc_id"], "locator": cell["locator"], "quote": cell["text"],
+                "column": cell["column"], "row": row["row"],
+            } for cell in cells.values()]
+            if target is None:
+                events.append({"type": "registry_unresolved", "origin": "table_register",
+                               "row": row["row"], "path_text": cells["path"]["text"],
+                               "evidence": row_evidence[0], "row_evidence": row_evidence})
+                continue
+            work_id = cells.get("work_id", {}).get("text", "").strip()
+            version = cells.get("version", {}).get("text", "").strip()
+            retention = cells.get("retention", {}).get("text", "").strip()
+            if work_id:
+                target["metadata"]["family"] = work_id
+                target["work_id"] = work_id
+            if version:
+                target["metadata"]["version"] = version
+                target["version"] = version
+            if retention:
+                target["retention"] = retention
+            target["registry_evidence"] = row_evidence
+            record = {"registry": registry, "row": row, "target": target, "work_id": work_id,
+                      "version": version, "cells": cells, "row_evidence": row_evidence}
+            parsed_rows.append(record)
+            if work_id and version:
+                version_index[(norm(work_id), norm(version))] = target
+            events.append({
+                "type": "register", "doc_id": target["doc_id"], "work_id": work_id,
+                "version": version, "retention": retention, "origin": "table_register",
+                "evidence": {"doc_id": registry["doc_id"], "locator": cells["path"]["locator"],
+                             "quote": cells["path"]["text"], "column": "path", "row": row["row"]},
+                "row_evidence": row_evidence,
+            })
+            active_hint.add(target["doc_id"])
+            alias_cell = cells.get("alias")
+            if alias_cell:
+                for alias in re.split(r"[,，;；|、]", alias_cell["text"]):
+                    alias = alias.strip().strip("`'\"“”")
+                    if len(norm(alias)) >= 2:
+                        _upsert_alias(alias_map, alias, target["doc_id"])
+                        events.append({
+                            "type": "alias", "alias": alias, "target_doc_id": target["doc_id"],
+                            "origin": "table_register",
+                            "evidence": {"doc_id": registry["doc_id"], "locator": alias_cell["locator"],
+                                         "quote": alias_cell["text"], "column": "alias", "row": row["row"]},
+                            "row_evidence": row_evidence,
+                        })
+    # Resolve supersedes cells only after every registry row has been indexed.
+    for record in parsed_rows:
+        target, work_id, cells = record["target"], record["work_id"], record["cells"]
+        sup_cell = cells.get("supersedes")
+        if not sup_cell or not sup_cell["text"].strip():
+            continue
+        for token in re.split(r"[,，;；|]", sup_cell["text"]):
+            token = token.strip()
+            if not token:
+                continue
+            old = version_index.get((norm(work_id), norm(token))) if work_id else None
+            if old is None:
+                refs = _find_refs(token, docs)
+                old = refs[0] if len(refs) == 1 else None
+            if old is None or old.get("doc_id") == target.get("doc_id"):
+                continue
+            superseded.add(old["doc_id"])
+            active_hint.add(target["doc_id"])
+            links.add((target["doc_id"], old["doc_id"]))
+            events.append({
+                "type": "supersede", "old_doc_id": old["doc_id"], "new_doc_id": target["doc_id"],
+                "origin": "table_register", "work_id": work_id,
+                "evidence": {"doc_id": record["registry"]["doc_id"], "locator": sup_cell["locator"],
+                             "quote": sup_cell["text"], "column": "supersedes", "row": record["row"]["row"]},
+                "row_evidence": record["row_evidence"],
+            })
+    # A registry "status" column, when present, is an administrative statement.
+    for record in parsed_rows:
+        status_cell = record["cells"].get("status")
+        if not status_cell:
+            continue
+        status = normalize_status(status_cell["text"])
+        doc_id = record["target"]["doc_id"]
+        if status == "superseded":
+            superseded.add(doc_id)
+        elif status == "active":
+            active_hint.add(doc_id)
+        if status != "unknown":
+            events.append({
+                "type": "active" if status == "active" else "supersede" if status == "superseded" else "registry_status",
+                "doc_id": doc_id, "old_doc_id": doc_id if status == "superseded" else None,
+                "new_doc_id": doc_id if status == "active" else None, "origin": "table_register",
+                "evidence": {"doc_id": record["registry"]["doc_id"], "locator": status_cell["locator"],
+                             "quote": status_cell["text"], "column": "status", "row": record["row"]["row"]},
+                "row_evidence": record["row_evidence"],
+            })
+    return events, superseded, active_hint, links
+
+
 def _is_governance_doc(doc: dict[str, Any]) -> bool:
     meta = doc.get("metadata", {})
     role = norm(meta.get("role") or meta.get("type") or meta.get("kind") or "")
     hay = " ".join([norm(meta.get("title", "")), norm(doc.get("relative_path", "")), role]).replace("-", "_")
-    return any(word.replace("-", "_") in hay for word in GOVERNANCE_WORDS) or role in {"admin", "version_note", "changelog"}
+    return (_is_governance_table_doc(doc) or
+            any(word.replace("-", "_") in hay for word in GOVERNANCE_WORDS) or
+            role in {"admin", "version_note", "changelog"})
 
 
 def _mine_governance(case: dict[str, Any], docs: list[dict[str, Any]], alias_map: dict[str, str]) -> tuple[list[dict[str, Any]], set[str], set[str], set[tuple[str, str]]]:
@@ -1481,17 +1804,22 @@ def resolve_versions(case: dict[str, Any], docs: list[dict[str, Any]]) -> dict[s
     sup3: set[str] = set()
     active3: set[str] = set()
     links3: set[tuple[str, str]] = set()
+    table_events: list[dict[str, Any]] = []
+    sup4: set[str] = set()
+    active4: set[str] = set()
+    links4: set[tuple[str, str]] = set()
     if LEVEL >= 2:
         note_events, sup3, active3, links3 = _mine_governance(case, docs, alias_map)
+        table_events, sup4, active4, links4 = _mine_table_governance(docs, alias_map)
     # Attach case/document aliases explicitly; this is also safe in v01.
     for doc in docs:
         doc["is_governance"] = _is_governance_doc(doc)
         meta = doc.get("metadata", {})
         status, reason = _status_from_metadata(meta)
         if LEVEL >= 2:
-            if doc["doc_id"] in (sup2 | sup3):
+            if doc["doc_id"] in (sup2 | sup3 | sup4):
                 status, reason = "superseded", "administrative_version_note"
-            elif doc["doc_id"] in (active2 | active3):
+            elif doc["doc_id"] in (active2 | active3 | active4):
                 status, reason = "active", "administrative_version_note"
         if status is None:
             status, reason = "active", "default_no_contradicting_status_metadata"
@@ -1504,8 +1832,8 @@ def resolve_versions(case: dict[str, Any], docs: list[dict[str, Any]]) -> dict[s
         doc["family"] = _family_key(doc)
         doc["version_id"] = doc["family"]
     # Add explicit replacement links from note events.
-    graph_links: set[tuple[str, str]] = set(links2) | links3
-    for ev in structured_events + note_events:
+    graph_links: set[tuple[str, str]] = set(links2) | links3 | links4
+    for ev in structured_events + table_events + note_events:
         if ev.get("type") == "supersede" and ev.get("new_doc_id") and ev.get("old_doc_id"):
             graph_links.add((ev["new_doc_id"], ev["old_doc_id"]))
     # If a family has an explicit work_id/version metadata and a clearly highest
@@ -1528,6 +1856,17 @@ def resolve_versions(case: dict[str, Any], docs: list[dict[str, Any]]) -> dict[s
                     d["effective_status"] = "superseded"
                     d["status_reason"] = "numeric_version_order_within_explicit_family"
                     graph_links.add((next(dd["doc_id"] for dd, nn in numeric if nn == newest), d["doc_id"]))
+    # Exact duplicate copies inherit lifecycle status from their canonical
+    # source; a copy of an obsolete version must not re-enter current answers.
+    for doc in docs:
+        if doc.get("duplicate_of"):
+            primary = next((d for d in docs if d["doc_id"] == doc["duplicate_of"]), None)
+            if primary and primary.get("effective_status") in {"superseded", "draft"}:
+                doc["effective_status"] = primary["effective_status"]
+                doc["status_reason"] = "duplicate_of:" + primary["doc_id"]
+                doc["inherits_status_from"] = primary["doc_id"]
+            elif primary:
+                doc["duplicate_status_source"] = primary["doc_id"]
     for new_id, old_id in graph_links:
         new_doc = next((d for d in docs if d["doc_id"] == new_id), None)
         old_doc = next((d for d in docs if d["doc_id"] == old_id), None)
@@ -1543,15 +1882,15 @@ def resolve_versions(case: dict[str, Any], docs: list[dict[str, Any]]) -> dict[s
     # Status evidence for machine-readable explanations.
     for doc in docs:
         ev = []
-        for event in structured_events + note_events:
+        for event in structured_events + table_events + note_events:
             if event.get("type") in {"active", "supersede"}:
                 if event.get("doc_id") == doc["doc_id"] or event.get("old_doc_id") == doc["doc_id"] or event.get("new_doc_id") == doc["doc_id"]:
                     ev.append(event)
         doc["status_evidence"] = ev[:12]
-    alias_events = [e for e in structured_events + note_events if e.get("type") == "alias"]
+    alias_events = [e for e in structured_events + table_events + note_events if e.get("type") == "alias"]
     for doc in docs:
         doc["aliases"] = sorted({alias for alias, target in alias_map.items() if target == doc["doc_id"]})
-        doc["governance_actions"] = [e for e in structured_events + note_events if e.get("doc_id") == doc["doc_id"] or e.get("old_doc_id") == doc["doc_id"] or e.get("new_doc_id") == doc["doc_id"]][:20]
+        doc["governance_actions"] = [e for e in structured_events + table_events + note_events if e.get("doc_id") == doc["doc_id"] or e.get("old_doc_id") == doc["doc_id"] or e.get("new_doc_id") == doc["doc_id"]][:20]
     # Family summary with current members.
     version_groups: list[dict[str, Any]] = []
     for family, members in sorted(families.items()):
@@ -1567,7 +1906,7 @@ def resolve_versions(case: dict[str, Any], docs: list[dict[str, Any]]) -> dict[s
         "aliases": [{"alias": a, "target_doc_id": t} for a, t in sorted(alias_map.items())],
         "alias_map": alias_map,
         "supersedes": sorted([{"new_doc_id": n, "old_doc_id": o} for n, o in graph_links], key=lambda x: (x["new_doc_id"], x["old_doc_id"])),
-        "events": structured_events + note_events,
+        "events": structured_events + table_events + note_events,
     }
 
 
@@ -1696,7 +2035,7 @@ def build_index_data(catalog: dict[str, Any], case: dict[str, Any]) -> dict[str,
         index_docs.append({k: doc.get(k) for k in (
             "doc_id", "title", "relative_path", "source_path", "sha256", "version", "effective_status",
             "status_reason", "family", "version_id", "language", "role", "is_governance", "duplicate_of",
-            "duplicate_group", "extraction_status", "format",
+            "duplicate_group", "extraction_status", "format", "work_id", "retention",
         )})
     glossary = _load_glossary(case)
     content = {
@@ -1707,9 +2046,19 @@ def build_index_data(catalog: dict[str, Any], case: dict[str, Any]) -> dict[str,
                   "active_documents": sum(1 for d in index_docs if d.get("effective_status") == "active")},
         "glossary": [[list(a), list(b)] for a, b in glossary],
     }
-    content["content_sha256"] = digest_obj(content)
+    content["content_sha256"] = _index_content_digest(content)
     content["built_at"] = now()
     return content
+
+
+def _index_content_digest(index: dict[str, Any]) -> str:
+    """Path/timestamp-independent content digest used for mirror recovery comparison."""
+    payload = {k: v for k, v in index.items() if k not in {"built_at", "content_sha256"}}
+    payload["documents"] = [
+        {k: v for k, v in doc.items() if k not in {"source_path"}}
+        for doc in payload.get("documents", [])
+    ]
+    return digest_obj(payload)
 
 
 def _sqlite_write(index: dict[str, Any], path: Path) -> None:
@@ -1806,8 +2155,7 @@ def check_manifest_basic(work: Path) -> list[str]:
         return [f"index_json_unreadable:{type(exc).__name__}"]
     if manifest.get("index_file_sha256") != sha256_file(index_path):
         errors.append("index_file_sha256_mismatch")
-    content = {k: v for k, v in index.items() if k not in {"built_at", "content_sha256"}}
-    if index.get("content_sha256") != digest_obj(content):
+    if index.get("content_sha256") != _index_content_digest(index):
         errors.append("index_content_sha256_mismatch")
     if manifest.get("content_sha256") != index.get("content_sha256"):
         errors.append("manifest_content_sha256_mismatch")
@@ -1849,6 +2197,47 @@ def index_search_work(work: Path, query: str, include_inactive: bool = False, to
     return search_index(index, query, glossary_from_index(index), include_inactive=include_inactive, top_k=top_k)
 
 
+def evidence_context(work: Path, evidence_id: str, window: int = 2) -> dict[str, Any]:
+    """Return an accessible hit plus adjacent evidence units for human/Agent review."""
+    work = Path(work)
+    errors = check_manifest_basic(work)
+    if errors:
+        return {"status": "error", "error": "index_invalid", "details": errors}
+    index, manifest = load_work_index(work)
+    records = index.get("records", [])
+    target_index = next((i for i, rec in enumerate(records) if rec.get("evidence_id") == evidence_id), None)
+    if target_index is None:
+        return {"status": "not_found", "evidence_id": evidence_id,
+                "error": "evidence_id_not_in_index"}
+    target = records[target_index]
+    same_doc = [i for i, rec in enumerate(records) if rec.get("doc_id") == target.get("doc_id")]
+    pos = same_doc.index(target_index)
+    window = max(0, min(int(window), 10))
+    chosen_positions = same_doc[max(0, pos - window):min(len(same_doc), pos + window + 1)]
+    doc = next((d for d in index.get("documents", []) if d.get("doc_id") == target.get("doc_id")), {})
+    context = []
+    for idx in chosen_positions:
+        rec = records[idx]
+        context.append({
+            "evidence_id": rec["evidence_id"], "doc_id": rec["doc_id"], "locator": rec["locator"],
+            "quote": rec["text"], "selected": rec["evidence_id"] == evidence_id,
+            "relative_position": chosen_positions.index(idx) - pos,
+        })
+    docs_by_id = {d["doc_id"]: d for d in index.get("documents", [])}
+    row_peers = _table_row_context(target, records, docs_by_id, limit=12)
+    return {
+        "status": "ok", "evidence_id": evidence_id, "doc_id": target["doc_id"],
+        "title": doc.get("title"), "relative_path": doc.get("relative_path"),
+        "source_path": doc.get("source_path"), "sha256": doc.get("sha256"),
+        "version": doc.get("version"), "effective_status": doc.get("effective_status"),
+        "locator": target["locator"], "target": {"quote": target["text"], "locator": target["locator"]},
+        "context": context, "window": window,
+        "same_row_context": [p for p in row_peers if p.get("context_relation") == "same_row"],
+        "same_column_context": [p for p in row_peers if p.get("context_relation") == "same_column"],
+        "note": "候选上下文不是自动结论；必须核对原句是否直接包含问题所需的值、单位、限定条件与版本。",
+    }
+
+
 def _doc_by_id(docs: list[dict[str, Any]], doc_id: str) -> dict[str, Any] | None:
     return next((d for d in docs if d["doc_id"] == doc_id), None)
 
@@ -1876,6 +2265,36 @@ def _measurements(text: str) -> set[tuple[str, str]]:
             number_n = number
         out.add((number_n, unit_n))
     return out
+
+
+_VALUE_QUESTION_WORDS = (
+    "多少", "几", "数值", "多高", "多大", "多长", "多久", "数量", "温度", "阈值", "浓度",
+    "剂量", "比例", "百分比", "含量", "编号", "文号", "年份", "日期", "误差", "显著",
+)
+_VALUE_QUESTION_EN = (
+    "how many", "how much", "what value", "temperature", "threshold", "concentration",
+    "dosage", "dose", "percentage", "ratio", "count", "error", "significance",
+)
+
+
+def _question_expects_value(question: str) -> bool:
+    q = norm(question)
+    return any(word in q for word in _VALUE_QUESTION_WORDS) or any(word in q for word in _VALUE_QUESTION_EN)
+
+
+def _has_answer_value(text: str) -> bool:
+    """A substantive value cue; a keyword-only sentence is context, not an answer."""
+    return bool(re.search(r"\d", text) or _measurements(text))
+
+
+def _date_values(text: str) -> set[str]:
+    return set(re.findall(r"\b\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\b", text))
+
+
+def _entity_codes(text: str) -> set[str]:
+    # Alphanumeric identifiers such as A1 or ID-42; plain measured
+    # numbers/units are deliberately excluded.
+    return {norm(x) for x in re.findall(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", text)}
 
 
 def _public_hit(hit: dict[str, Any], rank: int) -> dict[str, Any]:
@@ -1927,6 +2346,38 @@ def detect_conflicts(case: dict[str, Any], question: str, hits: list[dict[str, A
         if len(sides) >= 2:
             return {"reason": "explicit_conflict_declaration", "description": str(decl.get("reason") or decl.get("description") or "工单明确声明现行资料存在冲突"),
                     "topic": topic or question, "sides": sides[:4]}
+    # Same-entity date conflict, using same-row table evidence.  A table label
+    # hit alone has no date; its row peer becomes the verifiable quote side.
+    entities = _entity_codes(question)
+    if entities:
+        date_sides: dict[str, dict[str, Any]] = {}
+        for hit in active_hits[:30]:
+            related_units = [hit] + list(hit.get("same_row_context") or [])
+            is_relevant = any(ent in norm(hit.get("quote", "")) for ent in entities) or any(
+                ent in norm(peer.get("quote", "")) for ent in entities for peer in related_units
+            )
+            if not is_relevant:
+                continue
+            for unit in related_units:
+                dates = _date_values(unit.get("quote", ""))
+                if not dates:
+                    continue
+                for date in dates:
+                    if date not in date_sides:
+                        side = dict(unit)
+                        side["conflict_entity"] = next((e for e in entities if e in norm(hit.get("quote", "")) or
+                                                        any(e in norm(p.get("quote", "")) for p in related_units)), None)
+                        date_sides[date] = side
+                    if len(date_sides) >= 2:
+                        break
+                if len(date_sides) >= 2:
+                    break
+            if len(date_sides) >= 2:
+                break
+        if len(date_sides) >= 2:
+            return {"reason": "divergent_dates_in_current_evidence",
+                    "description": "同一标识的现行文字记录与表格同行单元给出不同日期",
+                    "topic": question, "sides": list(date_sides.values())[:4]}
     # Numeric divergence across topically comparable active units.  A same
     # measurement set is corroboration, not conflict; different quantities with
     # only one of them in the question should not become false conflicts.
@@ -1994,9 +2445,25 @@ def answer_question(question: dict[str, Any], index: dict[str, Any], case: dict[
     regular = [h for h in all_hits if not (_doc_by_id(docs, h["doc_id"]) or {}).get("is_governance")]
     hits = regular if regular else all_hits
     eligible_hits = [h for h in hits if h.get("eligible") and h.get("effective_status") == "active"]
+    alias_target_ids = set(search.get("alias_target_doc_ids", []))
+    if alias_target_ids:
+        target_hits = [h for h in eligible_hits if h["doc_id"] in alias_target_ids]
+        if target_hits:
+            # When the question names a registered alias, answer from its
+            # resolved current target first; legacy/independent works stay as
+            # review context rather than becoming competing answer claims.
+            eligible_hits = target_hits
+    numeric_expected = _question_expects_value(question["text"])
+    keyword_only_filtered = 0
+    if numeric_expected:
+        value_hits = [h for h in eligible_hits if _has_answer_value(h["quote"])]
+        keyword_only_filtered = len(eligible_hits) - len(value_hits)
+        # A sentence that repeats the question's keywords but provides no
+        # numeric value/code is a context candidate, not a final answer.
+        eligible_hits = value_hits
     conflict = None
-    if LEVEL >= 2:
-        conflict = detect_conflicts(case, question["text"], hits, docs)
+    if LEVEL >= 2 and eligible_hits:
+        conflict = detect_conflicts(case, question["text"], eligible_hits, docs)
     uncertainty: dict[str, Any] = {"level": "low", "codes": []}
     claims: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
@@ -2009,7 +2476,7 @@ def answer_question(question: dict[str, Any], index: dict[str, Any], case: dict[
             citations.append(citation)
         answer_text = (
             "无法给出唯一结论：现有可读且处于现行状态的资料存在冲突。"
-            + " ".join(f"一方原文为“{c['quote']}”[{c['claim_id']}]；" for c in citations)
+            + " ".join(f"一方原文（{c['relative_path']}，{c['locator']}）为“{c['quote']}”[{c['claim_id']}]；" for c in citations)
             + " 需要作者确认、更正版本或提供裁决记录后再回答。"
         )
         uncertainty = {
@@ -2021,10 +2488,16 @@ def answer_question(question: dict[str, Any], index: dict[str, Any], case: dict[
         confidence = "low"
     elif not eligible_hits:
         status = "unanswerable"
-        answer_text = "无法回答：在可读且处于现行状态的资料中，没有检索到足以支持该问题的原文。"
+        if keyword_only_filtered:
+            answer_text = "无法回答：检索到仅命中关键词的上下文，但没有包含问题所需具体数值/编号或单位的原句；关键词命中不能作为最终答案。"
+        else:
+            answer_text = "无法回答：在可读且处于现行状态的资料中，没有检索到足以支持该问题的原文。"
         denied = [d for d in docs if d.get("access") == "denied"]
         missing = "与问题主题相关的可读现行原文；现有索引未覆盖该问题。"
         codes = ["insufficient_evidence"]
+        if keyword_only_filtered:
+            codes.append("keyword_only_hits_not_answer")
+            missing += f" 另有 {keyword_only_filtered} 条仅命中关键词的上下文句未含具体值，需阅读其上下文并补充能直接回答的原句。"
         if denied:
             codes.append("permission_denied_in_scope")
             missing += f" 同时有 {len(denied)} 份候选资料因权限/可读性预检未读取，不能假定其中内容支持或反驳该问题。"
@@ -2052,6 +2525,21 @@ def answer_question(question: dict[str, Any], index: dict[str, Any], case: dict[
             seen_docs.add(hit["doc_id"])
             if len(selected) >= 3:
                 break
+        # A multi-part alias question often asks for two values in the same
+        # target document (e.g. mean and uncertainty); include the other
+        # query-relevant numeric line(s) from that resolved target.
+        if alias_target_ids and numeric_expected:
+            for hit in eligible_hits:
+                if len(selected) >= 3:
+                    break
+                if hit["doc_id"] not in alias_target_ids or hit in selected:
+                    continue
+                if not _has_answer_value(hit["quote"]):
+                    continue
+                if not (hit.get("matched_terms") or hit.get("expansion_matched_terms")):
+                    continue
+                selected.append(hit)
+                seen_text.add(norm(hit["quote"]))
         for rank, hit in enumerate(selected, 1):
             claim, citation = _claim_from_hit(answer_id, rank, hit, role="support")
             claims.append(claim)
@@ -2078,7 +2566,20 @@ def answer_question(question: dict[str, Any], index: dict[str, Any], case: dict[
         "excluded_inactive_evidence": excluded_inactive,
         "retrieval": {"query": question["text"], "expanded_terms": search["expanded_terms"],
                       "bridges": search["bridges"], "candidate_count": len(all_hits),
-                      "eligible_count": len(eligible_hits)},
+                      "eligible_count": len(eligible_hits),
+                      "numeric_expected": numeric_expected,
+                      "keyword_only_filtered": keyword_only_filtered},
+        "review": {
+            "required": True, "status": "pending_agent_review", "must_read_context": True,
+            "value_filter": {"numeric_expected": numeric_expected,
+                             "keyword_only_sentences_excluded": keyword_only_filtered,
+                             "evidence_units_selected": len(citations)},
+            "checklist": [
+                "用 context 或获准原文阅读每条命中的前后文，确认它直接回答问题而不是仅命中关键词。",
+                "核对原句中的具体数值、单位、限定条件、否定词与版本状态；不得改写单位或补造数值。",
+                "逐问复审 answer/claims/citations，未能确认时改为拒答或标 partial，再交付。",
+            ],
+        },
     }
 
 
@@ -2183,6 +2684,8 @@ def _contract_target(field: str, result: dict[str, Any]) -> tuple[bool, Any, str
         (("search", "searches", "search_results", "检索", "检索结果"), result.get("searches")),
         (("evidence", "citations", "sources", "引文", "证据", "来源"), result.get("evidence")),
         (("inventory", "documents", "catalog", "files", "资料清单", "文件清单"), result.get("documents")),
+        (("conflicts", "conflict_log", "contradictions", "disagreements", "冲突", "冲突记录"), result.get("conflicts", [])),
+        (("recovery_log", "recovery_logs", "recovery_history", "recovery_operations", "恢复日志", "恢复记录"), result.get("recovery_log", [])),
         (("version", "versions", "version_graph", "版本", "版本关系"), result.get("versions")),
         (("recovery", "recoveries", "恢复"), result.get("recovery")),
         (("operation", "operations", "logs", "operation_log", "操作记录"), result.get("operations")),
@@ -2200,16 +2703,128 @@ def _contract_target(field: str, result: dict[str, Any]) -> tuple[bool, Any, str
     return False, None, "unmapped"
 
 
+def build_conflict_log(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten conflict answers into a stable, real, machine-readable array."""
+    conflicts: list[dict[str, Any]] = []
+    for ans in answers:
+        if ans.get("status") != "conflict":
+            continue
+        positions = []
+        for claim in ans.get("claims", []):
+            for cite in claim.get("citations", []):
+                positions.append({
+                    "claim_id": claim.get("id"), "doc_id": cite.get("doc_id"),
+                    "title": cite.get("title"), "version": cite.get("version"),
+                    "effective_status": cite.get("effective_status"),
+                    "locator": cite.get("locator"), "quote": cite.get("quote"),
+                    "sha256": cite.get("sha256"), "evidence_id": cite.get("evidence_id"),
+                })
+        conflicts.append({
+            "id": f"conflict-{ans['id']}", "answer_id": ans["id"], "question": ans.get("question"),
+            "status": "conflict", "reason": ans.get("uncertainty", {}).get("reason"),
+            "message": ans.get("answer"), "positions": positions,
+            "uncertainty": ans.get("uncertainty"),
+        })
+    return conflicts
+
+
+def build_recovery_log(recovery_operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return actual recovery actions as an array (empty when none were requested)."""
+    entries: list[dict[str, Any]] = []
+    for index, item in enumerate(recovery_operations, 1):
+        report = item.get("report") if isinstance(item.get("report"), dict) else {}
+        entries.append({
+            "id": item.get("id") or f"recovery-{index}", "kind": item.get("kind") or "recover_index",
+            "status": report.get("status"), "mode": report.get("mode"),
+            "quarantined": report.get("quarantined"),
+            "errors_before": report.get("errors_before", []),
+            "reused_docs": report.get("reused_docs"),
+            "action": report.get("action"), "note": report.get("note"),
+        })
+    return entries
+
+
+def _contract_specs(case: dict[str, Any]) -> dict[str, str]:
+    raw = first_value(case, ("output_contract", "output_schema", "required_output_fields", "输出契约"))
+    specs: dict[str, str] = {}
+    if isinstance(raw, dict):
+        props = raw.get("properties") if isinstance(raw.get("properties"), dict) else raw
+        for key, value in props.items():
+            if key in {"$schema", "type", "required", "description", "title"}:
+                continue
+            if isinstance(value, str):
+                specs[str(key)] = value
+            elif isinstance(value, dict):
+                specs[str(key)] = str(value.get("type") or value.get("description") or "")
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("field") or item.get("key") or item.get("id")
+                if name:
+                    specs[str(name)] = str(item.get("type") or item.get("description") or "")
+    return specs
+
+
+def _contract_type_matches(value: Any, spec: str) -> bool:
+    expected = norm(spec)
+    if not expected:
+        return True
+    if any(word in expected for word in ("array", "list", "数组", "列表")):
+        return isinstance(value, list)
+    if any(word in expected for word in ("object", "dict", "mapping", "对象", "映射")):
+        return isinstance(value, dict)
+    if any(word in expected for word in ("boolean", "bool", "布尔")):
+        return isinstance(value, bool)
+    if any(word in expected for word in ("integer", "int", "整数")):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if any(word in expected for word in ("number", "float", "数值", "数字")):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if any(word in expected for word in ("string", "text", "str", "字符串", "文本")):
+        return isinstance(value, str)
+    return True
+
+
+def validate_contract_result(case: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    fields = _output_contract_fields(case)
+    specs = _contract_specs(case)
+    checks = []
+    errors = []
+    for field in fields:
+        present = field in result
+        value = result.get(field)
+        spec = specs.get(field, "")
+        type_ok = _contract_type_matches(value, spec) if present else False
+        item = {"field": field, "expected": spec or "unspecified", "present": present,
+                "non_null": value is not None, "type_ok": type_ok,
+                "actual_type": type(value).__name__ if present else "missing"}
+        checks.append(item)
+        if not present:
+            errors.append({"field": field, "code": "missing_required_field"})
+        elif value is None:
+            errors.append({"field": field, "code": "required_field_is_null"})
+        elif not type_ok:
+            errors.append({"field": field, "code": "contract_type_mismatch", "expected": spec,
+                           "actual_type": type(value).__name__})
+    return {"valid": not errors, "required_fields": fields, "checks": checks, "errors": errors,
+            "method": "presence_nullability_and_declared_type_check"}
+
+
 def adapt_contract(case: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     fields = _output_contract_fields(case)
+    specs = _contract_specs(case)
     audit = {"required_fields": fields, "present_fields": [], "satisfied_fields": [],
-             "unmapped_fields": [], "method": "deterministic_alias_mapping"}
+             "unmapped_fields": [], "type_errors": [], "method": "deterministic_alias_mapping"}
     for field in fields:
         full, value, via = _contract_target(field, result)
         result[field] = value if full else None
         audit["present_fields"].append(field)
         if full:
-            audit["satisfied_fields"].append({"field": field, "via": via})
+            spec = specs.get(field, "")
+            type_ok = _contract_type_matches(value, spec)
+            audit["satisfied_fields"].append({"field": field, "via": via, "type_ok": type_ok})
+            if not type_ok:
+                audit["type_errors"].append({"field": field, "expected": spec,
+                                             "actual_type": type(value).__name__, "via": via})
         else:
             audit["unmapped_fields"].append({"field": field, "reason": "no_fabricated_value_available"})
     if not fields:
@@ -2263,6 +2878,8 @@ def verify_result_obj(result: dict[str, Any], work: Path) -> dict[str, Any]:
         if status == "unanswerable" and claims:
             errors.append({"code": "unanswerable_has_claims", "answer_id": aid})
             checks += 1
+        active_citations_in_answer = 0
+        historical_citations_in_answer = 0
         claim_ids: set[str] = set()
         for claim in claims:
             total_claims += 1
@@ -2291,7 +2908,16 @@ def verify_result_obj(result: dict[str, Any], work: Path) -> dict[str, Any]:
                     errors.append({"code": "cited_hash_stale_or_mismatched", "answer_id": aid, "claim_id": cid, "doc_id": doc_id})
                 if doc.get("source_path") != cite.get("source_path"):
                     errors.append({"code": "cited_path_mismatch", "answer_id": aid, "claim_id": cid, "doc_id": doc_id})
-                if LEVEL >= 2 and doc.get("effective_status") != "active":
+                is_active_version = doc.get("effective_status") == "active"
+                historical_allowed = (
+                    claim.get("role") in {"historical_baseline", "derived", "comparison", "contrast", "baseline"}
+                    or cite.get("citation_role") == "historical_baseline"
+                )
+                if is_active_version:
+                    active_citations_in_answer += 1
+                elif LEVEL >= 2 and historical_allowed:
+                    historical_citations_in_answer += 1
+                elif LEVEL >= 2:
                     errors.append({"code": "cited_version_not_active", "answer_id": aid, "claim_id": cid, "doc_id": doc_id})
                 evidence_id = cite.get("evidence_id")
                 rec = records.get(str(evidence_id))
@@ -2309,6 +2935,8 @@ def verify_result_obj(result: dict[str, Any], work: Path) -> dict[str, Any]:
                     errors.append({"code": "claim_text_does_not_contain_linked_quote", "answer_id": aid, "claim_id": cid})
                 if cite.get("answer_id") != aid or cite.get("claim_id") != cid:
                     errors.append({"code": "citation_parent_mismatch", "answer_id": aid, "claim_id": cid})
+        if status == "answered" and historical_citations_in_answer and not active_citations_in_answer:
+            errors.append({"code": "historical_baseline_without_current_counterpart", "answer_id": aid})
         for i, claim in enumerate(claims):
             for cite in claim.get("citations", []):
                 if i == 0:
@@ -2351,6 +2979,14 @@ def _write_handoff(output: Path, result: dict[str, Any]) -> None:
         f"- 问答：完成 {sum(1 for a in result.get('answers', []) if a.get('status') == 'answered')}；冲突拒答 "
         f"{sum(1 for a in result.get('answers', []) if a.get('status') == 'conflict')}；证据不足 "
         f"{sum(1 for a in result.get('answers', []) if a.get('status') == 'unanswerable')}。",
+        "", "## 交付前必须逐问复审（不能省略）", "",
+        "本文件中的自动回答只是待复核草稿。Agent 必须对每个问题先用 "
+        "`/skills/weekly-skill/scripts/kbctl.py context --work /app/work --evidence-id <证据ID>` "
+        "阅读命中原句的前后文（或获准读取的原文上下文），逐问确认后再交付：",
+        "- 关键词命中不等于回答；若原句只重复题面词汇、没有具体数值/编号或单位，不得把它当最终答案。",
+        "- 数值题必须逐字核对原句中的数值、单位、条件、否定与版本；从原句直接作答，单位不得省略或改写。",
+        "- 上下文不足或上下文与问法不一致时，改写为 `unanswerable`/`conflict` 或标 `partial` 并说明缺什么。",
+        "- 最终结果保留 `review.required=true` 的逐问检查；确认每个 answer 都已复审后才能宣称交付。",
         "", "## 结果速览", "",
     ]
     for ans in result.get("answers", []):
@@ -2420,9 +3056,9 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
     # the prior state, so a corrupt index is actually observed and quarantined.
     if LEVEL >= 8 and plan["recovery_jobs"] and existing_index:
         try:
-            precheck = check_index(work, case_path)
+            precheck = check_index(work, case_path, task_path)
             recovery_report = recover_index(case_path, work, case=case, mode="auto",
-                                            prior_check=precheck)
+                                            prior_check=precheck, task_path=task_path)
             catalog = prepare_catalog(case, case_path, task_path)
             index = recovery_report["index"]
         except Exception as exc:
@@ -2470,6 +3106,8 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
             "id": req["id"], "query": req["text"], "status": "ok" if hits else "no_hits",
             "expanded_terms": result["expanded_terms"], "bridges": result["bridges"],
             "excluded_inactive_evidence": result.get("excluded_inactive", 0),
+            "alias_matches": result.get("alias_matches", []),
+            "alias_target_doc_ids": result.get("alias_target_doc_ids", []),
             "hits": hits,
         })
         append_log(work, events, "search", {"id": req["id"], "hits": len(hits),
@@ -2504,6 +3142,8 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
                 "level": "high", "code": "extraction_failed",
                 "message": (doc.get("extraction") or {}).get("error") or "提取失败",
             })
+    conflicts_out = build_conflict_log(answers_out)
+    recovery_log_out = build_recovery_log(recovery_operations)
     status = "partial" if (extraction_failed or missing) else "completed"
     result: dict[str, Any] = {
         "schema": SCHEMA,
@@ -2538,6 +3178,8 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
         "searches": searches_out,
         "answers": answers_out,
         "evidence": flattened,
+        "conflicts": conflicts_out,
+        "recovery_log": recovery_log_out,
         "recovery": {"operations": recovery_operations, "report": recovery_report},
         "uncertainty": {"items": uncertain_items, "summary": {
             "high": sum(1 for x in uncertain_items if x.get("level") == "high"),
@@ -2558,33 +3200,31 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
     }
     if task_path is not None:
         result["task_path"] = str(task_path)
-    # v08+ output-contract adaptation fills only fields with real mappings and
-    # explicitly lists unmapped names as null rather than inventing values.
-    if LEVEL >= 8:
-        result["contract_audit"] = adapt_contract(case, result)
-        if result["contract_audit"].get("unmapped_fields"):
-            result["status"] = "partial"
-            uncertain_items.append({
-                "scope": "output_contract", "level": "high", "code": "unmapped_contract_fields",
-                "message": "输出契约包含无法从真实结果映射的字段；已保留字段名并置 null，未伪造值。",
-                "fields": [x["field"] for x in result["contract_audit"]["unmapped_fields"]],
-            })
-            result["uncertainty"]["items"] = uncertain_items
-            result["uncertainty"]["summary"]["high"] = sum(1 for x in uncertain_items if x.get("level") == "high")
+    # Keep canonical auxiliary payloads before contract fields are materialized
+    # at the top level.  A contract is allowed to name "inventory" as an array;
+    # in that case result.json["inventory"] is the array, while the detailed
+    # inventory.json deliverable must remain the canonical object.
+    canonical_inventory = result["inventory"]
+    canonical_recovery = result["recovery"]
+    # Output-contract adaptation is available in every release: real standard
+    # fields are materialized as arrays/objects with declared-type validation,
+    # and unmapped names remain null + partial rather than being invented.
+    result["contract_audit"] = adapt_contract(case, result)
+    contract_validation = validate_contract_result(case, result)
+    result["contract_audit"]["validation"] = contract_validation
+    if result["contract_audit"].get("unmapped_fields") or not contract_validation["valid"]:
+        result["status"] = "partial"
+        uncertain_items.append({
+            "scope": "output_contract", "level": "high", "code": "contract_not_fully_satisfied",
+            "message": "输出契约未能由真实结果完整映射、补齐并通过字段/类型检查；未满足项已留痕，未伪造值。",
+            "unmapped_fields": [x["field"] for x in result["contract_audit"]["unmapped_fields"]],
+            "validation_errors": contract_validation["errors"],
+        })
+        result["uncertainty"]["items"] = uncertain_items
+        result["uncertainty"]["summary"]["high"] = sum(1 for x in uncertain_items if x.get("level") == "high")
     # Persist v01/v02 document manifests before verification.
-    atomic_write_json(output / "inventory.json", result["inventory"])
-    request=case.get('output_contract',{})
-    if isinstance(request,dict):
-        request=request.get('properties',request)
-        if request.get('inventory')=='array' or (isinstance(request.get('inventory'),dict) and request['inventory'].get('type')=='array'):
-            if isinstance(result['inventory'],dict):result['inventory_summary']=result['inventory']
-            result['inventory']=docs_public
-        if 'conflicts' in request and not result.get('conflicts'):
-            result['conflicts']=[i for i in uncertain_items if 'conflict' in str(i).lower() or '冲突' in str(i)]
-        if 'recovery_log' in request and (not result.get('recovery_log') or (not isinstance(result.get('recovery_log'),list) and (request['recovery_log']=='array' or (isinstance(request['recovery_log'],dict) and request['recovery_log'].get('type')=='array')))):
-            recovery_entry=result.get('recovery')
-            result['recovery_log']=recovery_entry if isinstance(recovery_entry,list) else ([recovery_entry] if recovery_entry else [])
-    atomic_write_json(work / "inventory.snapshot.json", result["inventory"])
+    atomic_write_json(output / "inventory.json", canonical_inventory)
+    atomic_write_json(work / "inventory.snapshot.json", canonical_inventory)
     atomic_write_json(output / "catalog.json", {
         "schema": "kb-catalog/v1", "case_id": result["case_id"], "documents": docs_public,
         "versions": versions_public, "generated_at": result["run_at"],
@@ -2612,9 +3252,11 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
                status="ok" if result["verification"].get("status") in {"verified", "structural_passed"} else "error")
     result["operations"] = events
     _write_jsonl(output / "operations.jsonl", events)
-    atomic_write_json(output / "recovery.json", result["recovery"])
-    if LEVEL >= 8:
-        atomic_write_json(output / "contract_audit.json", result.get("contract_audit", {}))
+    canonical_verification = result["verification"]
+    atomic_write_json(output / "recovery.json", canonical_recovery)
+    atomic_write_json(output / "contract_audit.json", result.get("contract_audit", {}))
+    atomic_write_json(output / "conflicts.json", result.get("conflicts", []))
+    atomic_write_json(output / "recovery_log.json", result.get("recovery_log", []))
     # Freeze uncertainty after verification/contract diagnostics.
     if result["verification"].get("status") == "failed":
         result["uncertainty"]["items"].append({
@@ -2622,7 +3264,7 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
             "message": "逐引文机械核验失败；结果标为 partial，不应提交为已验证答案。",
         })
         result["uncertainty"]["summary"]["high"] += 1
-    atomic_write_json(output / "verification.json", result["verification"])
+    atomic_write_json(output / "verification.json", canonical_verification)
     if LEVEL >= 9:
         result["evidence_graph"] = build_evidence_graph(result, glossary)
         atomic_write_json(output / "evidence_graph.json", result["evidence_graph"])
@@ -2646,7 +3288,8 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
             "status": "passed", "checked_at": now(),
             "files": ["result.json", "inventory.json", "catalog.json", "answers.json",
                       "searches.json", "evidence.jsonl", "verification.json", "operations.jsonl",
-                      "index_manifest.json", "handoff.md"],
+                      "index_manifest.json", "contract_audit.json", "conflicts.json",
+                      "recovery_log.json", "handoff.md"],
         }
         atomic_write_json(output / "result.json", result)
     if not quiet:
@@ -2657,12 +3300,18 @@ def run_pipeline(case_path: Path, task_path: Path | None, work: Path, output: Pa
     return result
 
 
-def check_index(work: Path, case_path: Path | None = None) -> dict[str, Any]:
+def check_index(work: Path, case_path: Path | None = None, task_path: Path | None = None) -> dict[str, Any]:
     """Deep integrity/drift check for the JSON+SQLite index."""
     work = Path(work)
     errors = check_manifest_basic(work)
     report: dict[str, Any] = {"valid": not errors, "errors": errors, "drift": {}, "checked_at": now()}
     idx_dir = work / "index"
+    manifest_for_check: dict[str, Any] = {}
+    try:
+        if (idx_dir / "manifest.json").is_file():
+            manifest_for_check = read_json(idx_dir / "manifest.json")
+    except Exception:
+        manifest_for_check = {}
     index: dict[str, Any] | None = None
     try:
         index = read_json(idx_dir / "index.json")
@@ -2672,17 +3321,22 @@ def check_index(work: Path, case_path: Path | None = None) -> dict[str, Any]:
         snapshot_path = work / "case.snapshot.json"
         if not case_path and snapshot_path.is_file():
             try:
-                manifest = read_json(idx_dir / "manifest.json") if (idx_dir / "manifest.json").is_file() else {}
-                case_path = Path(manifest.get("case_path") or snapshot_path)
+                case_path = Path(manifest_for_check.get("case_path") or snapshot_path)
             except Exception:
                 case_path = snapshot_path
+        if task_path is None and case_path:
+            sibling_task = Path(case_path).parent / "task.md"
+            if sibling_task.is_file():
+                task_path = sibling_task
+        if task_path is None and manifest_for_check.get("task_path"):
+            task_path = Path(manifest_for_check["task_path"])
         if case_path and Path(case_path).is_file():
             try:
                 case = read_json(Path(case_path))
                 # An explicitly supplied case (or one recovered from the
                 # persisted manifest above) is the comparison base; otherwise a
                 # moved/copied corpus would be compared against the old root.
-                fresh = prepare_catalog(case, Path(case_path), None)
+                fresh = prepare_catalog(case, Path(case_path), Path(task_path) if task_path else None)
                 old_docs = {d["doc_id"]: d for d in index.get("documents", [])}
                 fresh_docs = {d["doc_id"]: d for d in fresh["documents"] if d.get("access") == "allowed"}
                 old_allowed_ids = {d["doc_id"] for d in index.get("documents", [])}
@@ -2738,13 +3392,27 @@ def _quarantine_index(work: Path, suffix: str = "corrupt") -> str | None:
 
 
 def recover_index(case_path: Path, work: Path, case: dict[str, Any] | None = None,
-                  mode: str = "auto", prior_check: dict[str, Any] | None = None) -> dict[str, Any]:
+                  mode: str = "auto", prior_check: dict[str, Any] | None = None,
+                  task_path: Path | None = None) -> dict[str, Any]:
     """Quarantine a broken index and atomically rebuild from source workorder."""
     case_path = Path(case_path).resolve()
     work = Path(work).resolve()
     case = case if case is not None else read_json(case_path)
     idx_dir = work / "index"
-    check = prior_check if prior_check is not None else check_index(work, case_path)
+    old_manifest: dict[str, Any] = {}
+    try:
+        if (idx_dir / "manifest.json").is_file():
+            old_manifest = read_json(idx_dir / "manifest.json")
+    except Exception:
+        old_manifest = {}
+    if task_path is None:
+        sibling_task = case_path.parent / "task.md"
+        if sibling_task.is_file():
+            task_path = sibling_task
+    if task_path is None and old_manifest.get("task_path"):
+        task_path = Path(old_manifest["task_path"])
+    task_path = Path(task_path).resolve() if task_path else None
+    check = prior_check if prior_check is not None else check_index(work, case_path, task_path)
     old_index: dict[str, Any] | None = None
     try:
         old_index = read_json(idx_dir / "index.json")
@@ -2769,14 +3437,14 @@ def recover_index(case_path: Path, work: Path, case: dict[str, Any] | None = Non
     if not Path(base_case_path).is_file():
         base_case_path = case_snapshot
     try:
-        catalog = prepare_catalog(case, base_case_path, None, reuse_index=old_index, incremental=incremental)
+        catalog = prepare_catalog(case, base_case_path, task_path, reuse_index=old_index, incremental=incremental)
         index = build_index_data(catalog, case)
         manifest = write_index(work, index)
         manifest["case_path"] = str(case_path)
-        manifest["task_path"] = manifest.get("task_path")
+        manifest["task_path"] = str(task_path) if task_path else old_manifest.get("task_path")
         manifest["work_dir"] = str(work)
         atomic_write_json(idx_dir / "manifest.json", manifest)
-        after = check_index(work, case_path)
+        after = check_index(work, case_path, task_path)
         # Rebuild changed the work index by design; only an integrity failure
         # here is a recovery failure.
         integrity_failed = bool(after.get("errors")) and any(
@@ -2808,8 +3476,7 @@ def readback_outputs(output: Path, result: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     recommended = ["result.json", "inventory.json", "catalog.json", "answers.json", "searches.json",
                    "evidence.jsonl", "verification.json", "operations.jsonl", "index_manifest.json", "handoff.md"]
-    if LEVEL >= 8:
-        recommended.append("contract_audit.json")
+    recommended.extend(["contract_audit.json", "conflicts.json", "recovery_log.json"])
     for name in recommended:
         path = output / name
         if not path.is_file():
@@ -2836,6 +3503,10 @@ def readback_outputs(output: Path, result: dict[str, Any]) -> list[str]:
         manifest = read_json(output / "index_manifest.json")
         if manifest.get("content_sha256") != result.get("index", {}).get("content_sha256"):
             errors.append("readback_index_manifest_mismatch")
+        if not isinstance(disk.get("conflicts"), list) or read_json(output / "conflicts.json") != disk.get("conflicts"):
+            errors.append("readback_conflicts_mismatch")
+        if not isinstance(disk.get("recovery_log"), list) or read_json(output / "recovery_log.json") != disk.get("recovery_log"):
+            errors.append("readback_recovery_log_mismatch")
         evidence_rows = []
         with (output / "evidence.jsonl").open("r", encoding="utf-8") as handle:
             for line in handle:
@@ -3395,11 +4066,264 @@ def replay_run(case_path: Path, task_path: Path | None, baseline_result: Path, w
     return report
 
 
+def _flatten_answer_citations(answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    flat: list[dict[str, Any]] = []
+    for ans in answers:
+        for claim in ans.get("claims", []):
+            flat.extend(claim.get("citations", []))
+    return flat
+
+
+def _review_citation_from_index(evidence_id: str, index: dict[str, Any], index_docs: dict[str, dict[str, Any]],
+                                answer_id: str, claim_id: str) -> dict[str, Any]:
+    rec = next((r for r in index.get("records", []) if r.get("evidence_id") == evidence_id), None)
+    if rec is None:
+        raise ValueError(f"unknown evidence_id: {evidence_id}")
+    doc = index_docs.get(rec["doc_id"])
+    if doc is None:
+        raise ValueError(f"evidence has no index document: {evidence_id}")
+    citation = {
+        "answer_id": answer_id, "claim_id": claim_id, "evidence_id": evidence_id,
+        "doc_id": rec["doc_id"], "title": doc.get("title", rec["doc_id"]), "version": doc.get("version"),
+        "effective_status": doc.get("effective_status", "active"), "source_path": doc.get("source_path"),
+        "relative_path": doc.get("relative_path"), "sha256": doc.get("sha256"),
+        "locator": rec["locator"], "quote": rec.get("text", ""),
+    }
+    if citation["effective_status"] != "active":
+        citation["citation_role"] = "historical_baseline"
+    else:
+        citation["citation_role"] = "current"
+    return citation
+
+
+def _hydrate_review_claims(answer_id: str, decision: dict[str, Any], index: dict[str, Any],
+                           index_docs: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    raw_claims = decision.get("claims")
+    if raw_claims is None and decision.get("evidence_ids"):
+        raw_claims = [{"evidence_ids": [eid]} for eid in decision["evidence_ids"]]
+    if raw_claims is None:
+        raw_claims = []
+    claims: list[dict[str, Any]] = []
+    for i, raw in enumerate(raw_claims, 1):
+        cid = str(raw.get("id") or f"C{i}")
+        citations = list(copy.deepcopy(raw.get("citations") or []))
+        for eid in raw.get("evidence_ids") or []:
+            citations.append(_review_citation_from_index(str(eid), index, index_docs, answer_id, cid))
+        for cite in citations:
+            cite["answer_id"] = answer_id
+            cite["claim_id"] = cid
+            if cite.get("effective_status") != "active" and "citation_role" not in cite:
+                cite["citation_role"] = "historical_baseline"
+        if not citations:
+            raise ValueError(f"review claim {answer_id}/{cid} has neither evidence_ids nor citations")
+        text = raw.get("text")
+        if not text:
+            text = "资料原文称：" + "；".join(f"“{c['quote']}”" for c in citations)
+        claim = {k: v for k, v in raw.items() if k not in {"evidence_ids"}}
+        claim.update({"id": cid, "text": text, "citations": citations,
+                      "support_status": "agent_reviewed_quote_link"})
+        if any(c.get("effective_status") != "active" for c in citations) and not claim.get("role"):
+            claim["role"] = "historical_baseline"
+        elif not claim.get("role"):
+            claim["role"] = "support"
+        claims.append(claim)
+    return claims
+
+
+def _review_answer_text(claims: list[dict[str, Any]]) -> str:
+    if not claims:
+        return "经 Agent 复审：没有可引用的原句，已改判为证据不足。"
+    parts = []
+    for claim in claims:
+        quote = claim["citations"][0]["quote"]
+        parts.append(f"“{quote}”[{claim['id']}]")
+    return "经 Agent 逐问复审，依据原文：" + " ".join(parts) + " 结论仅以所列原句及其定位为限。"
+
+
+def _review_conflict_text(claims: list[dict[str, Any]]) -> str:
+    parts = []
+    for claim in claims:
+        c = claim["citations"][0]
+        parts.append(f"“{c['quote']}”[{claim['id']}]（{c['relative_path']}，{c['locator']}）")
+    return "经 Agent 复审登记为冲突，无法给出唯一结论：" + "；".join(parts) + "。需补充裁决记录或更正版本。"
+
+
+def submit_review(work: Path, result_path: Path, decisions_path: Path, reviewer: str | None = None,
+                  context_window: int | None = None, require_all: bool = True) -> dict[str, Any]:
+    """Apply Agent-reviewed answers atomically, re-verify and refresh derived artifacts."""
+    work = Path(work).resolve()
+    result_path = Path(result_path).resolve()
+    decisions = read_json(Path(decisions_path))
+    current = read_json(result_path)
+    if Path(current.get("work_dir", "")).resolve() != work:
+        return {"status": "failed", "error": "result_work_dir_mismatch"}
+    updated = copy.deepcopy(current)
+    case_snapshot = read_json(work / "case.snapshot.json")
+    index, _ = load_work_index(work)
+    index_docs = {d["doc_id"]: d for d in index.get("documents", [])}
+    reviewer_name = reviewer or decisions.get("reviewer") or "agent"
+    try:
+        cw = int(context_window if context_window is not None else decisions.get("context_window", 2))
+    except (TypeError, ValueError):
+        cw = 2
+    answers = updated.get("answers", [])
+    by_id = {str(a.get("id")): a for a in answers}
+    entries = decisions.get("questions")
+    if entries is None:
+        entries = decisions.get("answers")
+    if not isinstance(entries, list):
+        return {"status": "failed", "error": "decisions must contain a questions or answers list"}
+    applied: list[dict[str, Any]] = []
+    for d in entries:
+        if not isinstance(d, dict):
+            return {"status": "failed", "error": "decision entry must be an object"}
+        aid = str(d.get("id") or d.get("answer_id") or "")
+        ans = by_id.get(aid)
+        if ans is None:
+            return {"status": "failed", "error": f"unknown answer id: {aid}"}
+        kind = norm(d.get("decision") or d.get("status") or "accept")
+        note = str(d.get("note") or d.get("reason") or "")
+        checked = d.get("checked_evidence_ids") or d.get("context_evidence_ids") or []
+        try:
+            if kind in {"accept", "accepted", "reviewed", "keep", "pass", "approve"}:
+                review_status = "accepted"
+            elif kind in {"amend", "amended", "answer", "answered", "replace"}:
+                claims = _hydrate_review_claims(aid, d, index, index_docs)
+                if not claims:
+                    return {"status": "failed", "error": f"amend decision for {aid} requires claims or evidence_ids"}
+                ans["status"] = "answered"
+                ans["claims"] = claims
+                ans["citations"] = _flatten_answer_citations([ans])
+                ans["answer"] = d.get("answer") or _review_answer_text(claims)
+                ans["confidence"] = d.get("confidence") or "medium"
+                default_uncertainty = {
+                    "level": "low" if ans["confidence"] == "high" else "medium",
+                    "codes": ["agent_reviewed"],
+                    "message": "已由 Agent 对照命中上下文逐问复审；结论范围限于所列原句、单位、条件与版本。",
+                }
+                ans["uncertainty"] = d.get("uncertainty") or default_uncertainty
+                review_status = "amended"
+            elif kind in {"unanswerable", "refuse", "rejected", "insufficient_evidence"}:
+                ans["status"] = "unanswerable"
+                ans["claims"] = []
+                ans["citations"] = []
+                ans["confidence"] = "none"
+                ans["answer"] = d.get("answer") or "经 Agent 逐问复审：可读且处于现行状态的资料不足以支持该问题的具体答案。"
+                ans["uncertainty"] = d.get("uncertainty") or {
+                    "level": "high", "codes": ["agent_reviewed_insufficient_evidence"],
+                    "message": "已阅读命中上下文，但仍缺少可直接回答的原句。",
+                    "missing": "可定位的现行原句、明确数值/单位或必要的权威说明。",
+                }
+                review_status = "amended"
+            elif kind in {"conflict", "register_conflict", "disputed"}:
+                claims = _hydrate_review_claims(aid, d, index, index_docs)
+                if len(claims) < 2:
+                    return {"status": "failed", "error": f"conflict decision for {aid} requires at least two cited positions"}
+                for claim in claims:
+                    claim["role"] = "conflict_position"
+                    for cite in claim.get("citations", []):
+                        if cite.get("effective_status") != "active":
+                            return {"status": "failed", "error": f"conflict position for {aid} must be current/active: {cite.get('evidence_id')}"}
+                ans["status"] = "conflict"
+                ans["claims"] = claims
+                ans["citations"] = _flatten_answer_citations([ans])
+                ans["answer"] = d.get("answer") or _review_conflict_text(claims)
+                ans["confidence"] = "low"
+                ans["uncertainty"] = d.get("uncertainty") or {
+                    "level": "high", "codes": ["conflicting_current_evidence", "agent_registered_conflict"],
+                    "message": "Agent 复审发现现行原文间冲突，已登记，不输出单一结论。",
+                    "reason": note or "agent_registered_conflict",
+                    "missing": "能够解释差异的裁决记录、勘误或权威版本。",
+                }
+                review_status = "amended"
+            else:
+                return {"status": "failed", "error": f"unsupported review decision for {aid}: {kind}"}
+        except ValueError as exc:
+            return {"status": "failed", "error": str(exc)}
+        ans["review"] = {
+            "required": True, "status": review_status, "reviewer": reviewer_name,
+            "reviewed_at": now(), "context_window": cw, "decision": kind, "reason": note,
+            "checked_evidence_ids": checked,
+            "value_filter": (ans.get("review") or {}).get("value_filter", {}),
+            "completed_by": "agent_review_submission",
+        }
+        applied.append({"answer_id": aid, "status": ans["status"], "review_status": review_status})
+    if require_all:
+        pending = [a.get("id") for a in answers if (a.get("review") or {}).get("status") not in {"accepted", "amended"}]
+        if pending:
+            return {"status": "failed", "error": "review_incomplete_for_all_questions", "pending_answer_ids": pending}
+    # Rebuild all derived artifacts from the proposed answer set before commit.
+    updated["answers"] = answers
+    updated["evidence"] = _flatten_answer_citations(answers)
+    updated["conflicts"] = build_conflict_log(answers)
+    updated["contract_audit"] = adapt_contract(case_snapshot, updated)
+    contract_validation = validate_contract_result(case_snapshot, updated)
+    updated["contract_audit"]["validation"] = contract_validation
+    if not contract_validation.get("valid"):
+        updated["status"] = "partial"
+    verification = verify_result_obj(updated, work)
+    if verification.get("status") != "verified":
+        return {"status": "failed", "error": "post_review_verification_failed",
+                "verification": verification}
+    updated["verification"] = verification
+    # Refresh the per-answer entries inside top-level uncertainty, retaining
+    # document/permission/contract findings unchanged.
+    reviewed_ids = {x["answer_id"] for x in applied}
+    uncertainty = updated.setdefault("uncertainty", {"items": [], "summary": {}})
+    old_items = [x for x in uncertainty.get("items", []) if not (x.get("scope") == "answer" and x.get("answer_id") in reviewed_ids)]
+    for ans in answers:
+        if str(ans.get("id")) in reviewed_ids:
+            old_items.append({"scope": "answer", "answer_id": ans["id"], **ans.get("uncertainty", {})})
+    uncertainty["items"] = old_items
+    uncertainty["summary"] = {k: sum(1 for x in old_items if x.get("level") == k) for k in ("high", "medium", "low")}
+    if LEVEL >= 9:
+        updated["evidence_graph"] = build_evidence_graph(updated, glossary_from_index(index))
+        atomic_write_json(result_path.parent / "evidence_graph.json", updated["evidence_graph"])
+    events = load_log(work)
+    append_log(work, events, "review_submitted", {
+        "reviewer": reviewer_name, "context_window": cw, "applied": applied,
+        "verification": verification.get("status"),
+    })
+    updated["operations"] = events
+    updated["core_digest"] = compute_core_digest(updated)
+    out = result_path.parent
+    atomic_write_json(out / "answers.json", {"answers": answers, "evidence": updated["evidence"]})
+    _write_jsonl(out / "evidence.jsonl", updated["evidence"])
+    atomic_write_json(out / "conflicts.json", updated["conflicts"])
+    atomic_write_json(out / "verification.json", verification)
+    atomic_write_json(out / "contract_audit.json", updated["contract_audit"])
+    atomic_write_json(out / "recovery_log.json", updated.get("recovery_log", []))
+    _write_jsonl(out / "operations.jsonl", events)
+    atomic_write_json(out / "result.json", updated)
+    _write_handoff(out, updated)
+    report = {
+        "status": "reviewed" if not any(x["review_status"] == "amended" for x in applied) else "amended",
+        "reviewer": reviewer_name, "context_window": cw, "applied": applied,
+        "verification": verification.get("status"), "core_digest": updated["core_digest"],
+        "contract_valid": contract_validation.get("valid"), "result_path": str(result_path),
+        "reviewed_at": now(),
+    }
+    errors = readback_outputs(out, updated)
+    updated["readback_verification"] = {
+        "status": "passed" if not errors else "failed", "checked_at": now(), "errors": errors,
+        "files": ["result.json", "inventory.json", "catalog.json", "answers.json", "searches.json",
+                  "evidence.jsonl", "verification.json", "operations.jsonl", "index_manifest.json",
+                  "contract_audit.json", "conflicts.json", "recovery_log.json", "handoff.md"],
+    }
+    if errors:
+        updated["status"] = "partial"
+        report["status"] = "failed"
+        report["readback_errors"] = errors
+    atomic_write_json(out / "result.json", updated)
+    atomic_write_json(out / "review_report.json", report)
+    return report
+
+
 COMMAND_LEVEL = {
-    "run": 1, "search": 1, "ask": 1, "verify": 4,
+    "run": 1, "search": 1, "context": 1, "ask": 1, "verify": 4,
     "check-index": 5, "recover-index": 5,
     "plan-organize": 6, "apply-organize": 6, "rollback-organize": 6,
-    "recover": 7, "diff": 9, "audit": 10, "audit-verify": 10, "replay": 10,
+    "recover": 7, "contract-check": 1, "review": 1, "diff": 9, "audit": 10, "audit-verify": 10, "replay": 10,
 }
 
 
@@ -3411,6 +4335,12 @@ def _cmd_search(args: argparse.Namespace) -> int:
     result = index_search_work(Path(args.work), args.query, include_inactive=args.all and LEVEL >= 2, top_k=args.top)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 1 if result.get("error") else 0
+
+
+def _cmd_context(args: argparse.Namespace) -> int:
+    result = evidence_context(Path(args.work), args.evidence_id, args.window)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result.get("status") == "ok" else 1
 
 
 def _load_case_context(work: Path) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
@@ -3445,7 +4375,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_index(args: argparse.Namespace) -> int:
-    report = check_index(Path(args.work), Path(args.case) if args.case else None)
+    report = check_index(Path(args.work), Path(args.case) if args.case else None,
+                         Path(args.task) if args.task else None)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report.get("valid") else 1
 
@@ -3458,7 +4389,8 @@ def _cmd_recover_index(args: argparse.Namespace) -> int:
     # Make case context available even when recovering into a fresh directory.
     if not (work / "case.snapshot.json").is_file():
         atomic_write_json(work / "case.snapshot.json", read_json(case_path))
-    report = recover_index(case_path, work, mode=args.mode)
+    report = recover_index(case_path, work, mode=args.mode,
+                           task_path=Path(args.task) if args.task else None)
     public = {k: v for k, v in report.items() if k != "index"}
     atomic_write_json(work / "recovery.latest.json", public)
     print(json.dumps(public, ensure_ascii=False, indent=2))
@@ -3488,7 +4420,8 @@ def _cmd_rollback_organize(args: argparse.Namespace) -> int:
 def _cmd_recover(args: argparse.Namespace) -> int:
     work = Path(args.work)
     case_path = Path(args.case)
-    index_report = recover_index(case_path, work, mode=args.mode, prior_check=None) if getattr(args, "index", True) else {"status": "skipped"}
+    index_report = recover_index(case_path, work, mode=args.mode, prior_check=None,
+                                 task_path=Path(args.task) if getattr(args, "task", None) else None) if getattr(args, "index", True) else {"status": "skipped"}
     organize_report = recover_organize(work) if getattr(args, "organize", True) else {"status": "skipped"}
     report = {"status": "ok" if index_report.get("status") != "failed" and organize_report.get("status") != "failed" else "failed",
               "index": {k: v for k, v in index_report.items() if k != "index"}, "organize": organize_report,
@@ -3510,6 +4443,28 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     report = audit_workspace(Path(args.work), Path(args.output) if args.output else None)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report.get("valid") else 1
+
+
+def _cmd_contract_check(args: argparse.Namespace) -> int:
+    case = read_json(Path(args.case))
+    result_path = Path(args.result)
+    result = read_json(result_path)
+    report = validate_contract_result(case, result)
+    report["result_path"] = str(result_path.resolve())
+    report["checked_at"] = now()
+    atomic_write_json(result_path.parent / "contract_validation.json", report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("valid") else 1
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    report = submit_review(
+        Path(args.work), Path(args.result), Path(args.decisions),
+        reviewer=args.reviewer, context_window=args.context_window,
+        require_all=not args.allow_partial,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("status") in {"reviewed", "amended"} else 1
 
 
 def _cmd_audit_verify(args: argparse.Namespace) -> int:
@@ -3549,6 +4504,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--id", default="ask")
     p.add_argument("--output")
     p.set_defaults(func=_cmd_ask)
+    p = sub.add_parser("context", help="show a search hit and its adjacent readable evidence units")
+    p.add_argument("--work", default="/app/work")
+    p.add_argument("--evidence-id", required=True)
+    p.add_argument("--window", type=int, default=2)
+    p.set_defaults(func=_cmd_context)
     p = sub.add_parser("verify", help="mechanically verify every claim citation (v04+)")
     p.add_argument("--result", required=True)
     p.add_argument("--work")
@@ -3556,11 +4516,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("check-index", help="deep index integrity/drift check (v05+)")
     p.add_argument("--work", default="/app/work")
     p.add_argument("--case")
+    p.add_argument("--task", help="control task file to exclude from source comparison")
     p.set_defaults(func=_cmd_check_index)
     p = sub.add_parser("recover-index", help="quarantine and atomically rebuild an index (v05+)")
     p.add_argument("--case", required=True)
     p.add_argument("--work", default="/app/work")
     p.add_argument("--mode", choices=("auto", "full", "incremental"), default="auto")
+    p.add_argument("--task", help="control task file to preserve/exclude during recovery")
     p.set_defaults(func=_cmd_recover_index)
     p = sub.add_parser("plan-organize", help="plan a deterministic non-destructive copy layout (v06+)")
     p.add_argument("--work", default="/app/work")
@@ -3579,6 +4541,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--case", required=True)
     p.add_argument("--work", default="/app/work")
     p.add_argument("--mode", choices=("auto", "full", "incremental"), default="auto")
+    p.add_argument("--task", help="control task file to preserve/exclude during recovery")
     p.set_defaults(func=_cmd_recover)
     p = sub.add_parser("diff", help="diff two versioned documents by locator (v09+)")
     p.add_argument("--work", default="/app/work")
@@ -3593,6 +4556,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("audit-verify", help="verify an operations JSONL hash chain (v10)")
     p.add_argument("--log", required=True)
     p.set_defaults(func=_cmd_audit_verify)
+    p = sub.add_parser("contract-check", help="check required workorder fields and declared types (v08+)")
+    p.add_argument("--case", required=True)
+    p.add_argument("--result", required=True)
+    p.set_defaults(func=_cmd_contract_check)
+    p = sub.add_parser("review", help="apply Agent-reviewed answers/conflicts, re-verify and refresh outputs")
+    p.add_argument("--work", default="/app/work")
+    p.add_argument("--result", required=True)
+    p.add_argument("--decisions", required=True, help="JSON file with reviewer and questions/answers decisions")
+    p.add_argument("--reviewer")
+    p.add_argument("--context-window", type=int)
+    p.add_argument("--allow-partial", action="store_true", help="do not require every answer to be reviewed")
+    p.set_defaults(func=_cmd_review)
     p = sub.add_parser("replay", help="fresh deterministic replay and digest comparison (v10)")
     p.add_argument("--case", required=True)
     p.add_argument("--task")

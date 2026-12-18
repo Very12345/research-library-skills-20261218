@@ -22,6 +22,14 @@
 | `index` | SQLite 检索索引；正文片段定位、别名、行政说明和版本关系分别可查 |
 | `archive_manifest.json` | 归档成员、源大小/哈希、去程 SHA-256、权限、访问范围、保存期限和恢复规则 |
 | `deliverables.json` | 最终交付清单的 SHA-256 与字节数；不包含自身，避免自引用 |
+| `file_provenance.jsonl` | 逐件（每个物理 `doc_id` 一行）字段来源汇总；字段值附 `evidence[{source,source_kind,locator,quote,method}]`；无显式字段时说明无元数据，不猜 |
+| `version_diffs[].numeric_changes` | 从实际增删行配对得到的数值前后值、`delta=after-before`、单位、旧/新原句；只对有依据的变化输出 |
+| `version_diffs[].decision_basis` | 版本边规则与登记/行政证据、前后版本号；不使用 mtime |
+| `value_conflicts.json` | 同标识符在不同原文来源出现不同日期时的未决冲突、并列证据与 `resolution_condition` |
+| `answer.citations[]` | 每条引用含 `doc_id/title/source_relpath/source_paths/library_relpath/version/work_id/locator/quote/sha256/evidence_scope`；由原文段落或登记行实际定位 |
+| `answer.evidence_scope` | 每问的证据范围：原始路径、版本、定位符、引句清单、限制 |
+| `output_contract` 顶层字段 | `inventory`、`answers`、`conflicts`、`recovery_log`、`alias_map` 等按契约类型真实填充；见 `manifests/contract_report.json` |
+| `final_check.json`（work） | `finalize` 回执：答案同步来源、引用回查、验证/交接结果、最终归档哈希与恢复别名一致性 |
 
 ## 证据强度
 

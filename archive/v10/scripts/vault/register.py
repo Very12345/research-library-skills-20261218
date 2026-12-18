@@ -41,8 +41,21 @@ def infer(result,out):
             ver=get(row,'version','revision','版本','版本号')
             prior=get(row,'supersedes','replaces','previous_version','替代','上一版','前版')
             if not target or not (ver or prior):continue
-            excerpt=lines[int(loc.split(':')[1])-1] if loc.startswith('line:') else prior or ver
-            ev={'source':doc['canonical_source'],'source_doc':doc.get('doc_id'),'locator':loc,'quote':excerpt,'method':'register-row','fields':row,'source_sha256':doc['sha256']}
+            if loc.startswith('line:'):
+                line_no=int(loc.split(':')[1])
+                excerpt=lines[line_no-1] if 0 < line_no <= len(lines) else ''
+                # extraction.jsonl 对 CSV/TSV 的段落定位是 row:N（N 与原文行号一致含表头）。
+                locator=f"row:{line_no}"
+            else:
+                target_hit=None
+                for n,line in enumerate(lines,1):
+                    if (target and target in line) or (ver and str(ver) in line):
+                        target_hit=(n,line.strip());break
+                if target_hit:
+                    locator=f"L{target_hit[0]}"; excerpt=target_hit[1]
+                else:
+                    locator='L1'; excerpt=(lines[0].strip() if lines else (prior or ver))
+            ev={'source':doc['canonical_source'],'source_doc':doc.get('doc_id'),'locator':locator,'quote':excerpt,'method':'register-row','fields':row,'source_sha256':doc['sha256']}
             if len(refs[target])!=1:
                 issues.append({'reason':'missing_or_ambiguous_target','evidence':ev});continue
             rows.append((family,ver,next(iter(refs[target])),prior,ev))

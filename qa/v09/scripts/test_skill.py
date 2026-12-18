@@ -7,7 +7,9 @@ temporary directory at test time and every expected value is derived from it.
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +17,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 
 LEVEL = 9
@@ -75,7 +78,7 @@ def build_fixture(root: Path, case_id: str = "synthetic-unlisted-case", variant:
     (library / "data").mkdir(parents=True, exist_ok=True)
     (library / "restricted").mkdir(parents=True, exist_ok=True)
     (library / "notes" / "protocol_v1.md").write_text(
-        "# 温控协议 v1\n旧版样本处理温度为 4°C。\n旧版的处理流程仅作历史记录。\n历史归档编号 ZXQ-1947。\n", encoding="utf-8")
+        "# 温控协议 v1\n旧版样本处理温度为 4°C。\n旧版的处理流程仅作历史记录。\n历史归档标记 ZXQ-1947。\n", encoding="utf-8")
     (library / "notes" / "protocol_v2.md").write_text(
         "# 温控协议 v2\n现行样本处理温度为 25°C。\n长期保存样本时温度为 -80°C。\n长期保存前应更换冻存管。\n", encoding="utf-8")
     (library / "notes" / "admin_version_note.md").write_text(
@@ -199,6 +202,84 @@ class SkillRegression(unittest.TestCase):
         shutil.copytree(self.work, work)
         shutil.copytree(self.out, out)
         return work, out
+
+    def test_00_every_built_artifact_imports_sqlite3(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(source, r"(?m)^import sqlite3$")
+        # The shipped artifact must run from a clean module namespace, not only
+        # compile because sqlite3 happened to be injected by a test runner.
+        proc = cli("--release")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["level"], LEVEL)
+
+    def test_07_per_material_denied_paths_and_subtree_never_open(self):
+        perm_root = self.root / "permission_merge"
+        library = perm_root / "library"
+        (library / "notes").mkdir(parents=True, exist_ok=True)
+        (library / "拒读子树" / "更深").mkdir(parents=True, exist_ok=True)
+        (library / "notes" / "allowed.md").write_text("公开标记 AL-7 在获准文件中。\n", encoding="utf-8")
+        (library / "notes" / "额外禁读.md").write_text("额外禁读哨兵 NEVER-OPEN-77。\n", encoding="utf-8")
+        (library / "拒读子树" / "私密.txt").write_text("私密哨兵 PRIVATE-OPEN-91。\n", encoding="utf-8")
+        (library / "拒读子树" / "更深" / "误标允许.txt").write_text("子树哨兵 SUBTREE-OPEN-92。\n", encoding="utf-8")
+        case = {
+            "case_id": "permission-merge-case",
+            "library_root": "library",
+            "materials": [
+                {"path": "notes/allowed.md", "title": "公开资料"},
+                {"path": "拒读子树/私密.txt", "access": "denied", "title": "根级材料拒绝"},
+                {"path": "拒读子树/更深/误标允许.txt", "access": "allow", "title": "被父目录拒绝覆盖"},
+                {"path": "notes/额外禁读.md", "permission": {"read": False}, "title": "材料权限对象拒绝"},
+            ],
+            "denied_paths": ["拒读子树", "notes/额外禁读.md"],
+            "questions": [{"id": "q_allow", "text": "公开标记 AL-7 是什么？"}],
+        }
+        case_path = perm_root / "case.json"
+        task_path = perm_root / "task.md"
+        case_path.write_text(json.dumps(case, ensure_ascii=False, indent=2), encoding="utf-8")
+        task_path.write_text("# 合成权限合并测试\n", encoding="utf-8")
+        work, out = perm_root / "work", perm_root / "output"
+
+        spec = importlib.util.spec_from_file_location("kb_artifact_under_permission_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        # Import must not create __pycache__ inside the frozen release tree.
+        previous_dont_write = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = previous_dont_write
+        opened: list[str] = []
+        original_open = Path.open
+
+        def guarded_open(self: Path, mode: str = "r", *args, **kwargs):
+            normalized = str(self).replace("\\", "/")
+            if "/拒读子树/" in normalized or self.name == "额外禁读.md":
+                opened.append(normalized)
+                raise AssertionError(f"permission-denied file was opened: {normalized}")
+            return original_open(self, mode, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", guarded_open):
+            result = module.run_pipeline(case_path, task_path, work, out, quiet=True)
+        self.assertEqual(opened, [], f"denied files reached open: {opened}")
+        self.assertEqual(result["status"], "completed")
+        by_path = {d["relative_path"].replace("\\", "/"): d for d in result["documents"]}
+        self.assertEqual(by_path["notes/allowed.md"]["access"], "allowed")
+        for rel in ("拒读子树/私密.txt", "拒读子树/更深/误标允许.txt", "notes/额外禁读.md"):
+            self.assertEqual(by_path[rel]["access"], "denied", by_path[rel])
+            self.assertFalse(by_path[rel]["permission"]["allowed"])
+            self.assertTrue(by_path[rel]["permission"]["checked_before_read"])
+            self.assertTrue(str(by_path[rel]["permission"]["policy_code"]).startswith("denied_paths") or
+                            str(by_path[rel]["permission"]["policy_code"]).endswith("_denied") or
+                            by_path[rel]["permission"]["policy_code"] in {"read_flag_false", "explicit_boolean", "explicit_deny"})
+            self.assertNotIn("sha256", by_path[rel])
+        self.assertEqual(result["answers"][0]["status"], "answered")
+        self.assertIn("AL-7", result["answers"][0]["citations"][0]["quote"])
+        for path in list(out.rglob("*")) + [work / "index" / "index.json", work / "catalog.json", work / "inventory.snapshot.json"]:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                for sentinel in ("NEVER-OPEN-77", "PRIVATE-OPEN-91", "SUBTREE-OPEN-92"):
+                    self.assertNotIn(sentinel, text, f"{sentinel} leaked into {path}")
 
     def test_01_permission_before_read_and_inventory(self):
         docs = {d["doc_id"]: d for d in self.result["documents"]}
@@ -408,6 +489,120 @@ class SkillRegression(unittest.TestCase):
         self.assertIsNone(res2["novel_unmapped_field"])
         self.assertEqual(res2["status"], "partial")
         self.assertTrue(any(x["field"] == "novel_unmapped_field" for x in res2["contract_audit"]["unmapped_fields"]))
+
+    def test_08_standard_array_contract_fields_are_really_filled(self):
+        contract_root = self.root / "contract_arrays"
+        shutil.copytree(self.root / "library", contract_root / "library")
+        case = json.loads(self.case_path.read_text(encoding="utf-8"))
+        case["case_id"] = "contract-arrays-exact"
+        case["output_contract"] = {
+            "inventory": "array", "answers": "array", "conflicts": "array", "recovery_log": "array",
+        }
+        case["jobs"] = [{"id": "contract-recovery-job", "kind": "recover_index"}]
+        case_path = contract_root / "case.json"
+        task_path = contract_root / "task.md"
+        case_path.write_text(json.dumps(case, ensure_ascii=False, indent=2), encoding="utf-8")
+        task_path.write_text("# 合成输出契约数组测试\n", encoding="utf-8")
+        work, out = contract_root / "work", contract_root / "output"
+        result = run_case(case_path, task_path, work, out)
+        for field in ("inventory", "answers", "conflicts", "recovery_log"):
+            self.assertIsInstance(result[field], list, f"{field} must be a real array")
+            self.assertIsNotNone(result[field])
+        self.assertEqual(result["inventory"], result["documents"])
+        self.assertEqual(result["inventory"], json.loads((out / "catalog.json").read_text(encoding="utf-8"))["documents"])
+        self.assertEqual(result["answers"], json.loads((out / "answers.json").read_text(encoding="utf-8"))["answers"])
+        self.assertEqual(result["conflicts"], json.loads((out / "conflicts.json").read_text(encoding="utf-8")))
+        self.assertEqual(result["recovery_log"], json.loads((out / "recovery_log.json").read_text(encoding="utf-8")))
+        if LEVEL >= 2:
+            self.assertTrue(any(c["answer_id"] == "q_temp" and c["positions"] for c in result["conflicts"]))
+            self.assertEqual(len(result["conflicts"]), 1)
+        else:
+            self.assertEqual(result["conflicts"], [])
+        self.assertEqual(len(result["inventory"]), len(result["documents"]))
+        if LEVEL >= 8:
+            self.assertTrue(result["recovery_log"], "explicit recovery operation should be recorded as a real array item")
+            self.assertEqual(result["recovery_log"][0]["kind"], "recover_index")
+        else:
+            self.assertEqual(result["recovery_log"], [])
+        self.assertEqual(result["contract_audit"]["unmapped_fields"], [])
+        self.assertEqual(result["contract_audit"]["type_errors"], [])
+        self.assertTrue(result["contract_audit"]["validation"]["valid"])
+        self.assertEqual(result["status"], "completed")
+        proc = cli("contract-check", "--case", str(case_path), "--result", str(out / "result.json"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        check = json.loads(proc.stdout)
+        self.assertTrue(check["valid"])
+        self.assertEqual(check["required_fields"], ["inventory", "answers", "conflicts", "recovery_log"])
+
+    def test_09_no_global_input_root_and_context_review_for_numeric_answer(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn('Path("/input")', source)
+        local = self.root / "no_root_local"
+        (local / "notes").mkdir(parents=True, exist_ok=True)
+        (local / "notes" / "answer.md").write_text(
+            "# 温度记录\n"
+            "温度记录表的填写说明见下文，这里没有给出设定值。\n"
+            "样本处理温度是多少？这句只重复询问的样本处理温度，没有给出数值或单位。\n"
+            "样本处理温度设定为 42°C，并保持五分钟。\n", encoding="utf-8")
+        case = {
+            "case_id": "local-no-root-context-review",
+            "materials": [{"path": "notes/answer.md", "title": "温度答复记录", "access": "allow"}],
+            "questions": [{"id": "q_value", "text": "样本处理温度是多少？"}],
+            "searches": [{"id": "s_keyword", "query": "样本处理温度是多少？"}],
+        }
+        case_path = local / "case.json"
+        task_path = local / "task.md"
+        case_path.write_text(json.dumps(case, ensure_ascii=False, indent=2), encoding="utf-8")
+        task_path.write_text("# 本地无根字段案例\n仅使用 case 目录内资料。\n", encoding="utf-8")
+        # A sibling directory named in a root key is outside the case directory
+        # and must not be selected as an implicit/absolute root.
+        outside = self.root / "no_root_outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        (outside / "outside_only.md").write_text("外部哨兵 OUTSIDE-ROOT-801。\n", encoding="utf-8")
+
+        spec = importlib.util.spec_from_file_location("kb_artifact_under_root_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        previous_dont_write = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = previous_dont_write
+        discovered_roots = module._find_root_values(case, local.resolve())
+        self.assertEqual(discovered_roots, [local.resolve()])
+        self.assertTrue(all(module.is_within(r, local) for r in discovered_roots))
+        escaped_case = dict(case)
+        escaped_case["library_root"] = "../no_root_outside"
+        escaped_roots = module._find_root_values(escaped_case, local.resolve())
+        self.assertEqual(escaped_roots, [local.resolve()])
+        self.assertNotIn(outside.resolve(), escaped_roots)
+
+        work, out = self.root / "no_root_local_work", self.root / "no_root_local_output"
+        result = run_case(case_path, task_path, work, out)
+        self.assertEqual(len(result["documents"]), 1)
+        self.assertEqual(result["documents"][0]["relative_path"], "notes/answer.md")
+        self.assertEqual(Path(result["documents"][0]["source_path"]).resolve().parent.parent, local.resolve())
+        ans = result["answers"][0]
+        self.assertEqual(ans["status"], "answered", ans)
+        self.assertTrue(ans["citations"])
+        self.assertIn("42°C", ans["citations"][0]["quote"])
+        self.assertTrue(all(re.search(r"\d", c["quote"]) for c in ans["citations"]))
+        self.assertGreaterEqual(ans["retrieval"]["keyword_only_filtered"], 1)
+        self.assertTrue(ans["review"]["required"])
+        self.assertEqual(ans["review"]["status"], "pending_agent_review")
+        context = json.loads(cli(
+            "context", "--work", str(work), "--evidence-id", ans["citations"][0]["evidence_id"], "--window", "2",
+            check=True,
+        ).stdout)
+        self.assertEqual(context["status"], "ok")
+        self.assertTrue(any(c.get("selected") for c in context["context"]))
+        self.assertTrue(any("只重复询问" in c["quote"] for c in context["context"]))
+        self.assertIn("候选上下文不是自动结论", context["note"])
+        for path in list(out.rglob("*")) + [work / "index" / "index.json"]:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn("OUTSIDE-ROOT-801", text)
 
     @unittest.skipUnless(LEVEL >= 9, "evidence graph and diff introduced in v09")
     def test_v09_evidence_graph_and_version_diff(self):
